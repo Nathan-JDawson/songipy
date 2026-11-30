@@ -1,7 +1,7 @@
 ---
 description: Researches, scopes, and writes implementation plans. Use for planning and architecture decisions; makes no file edits.
 mode: subagent
-model: openrouter/~deepseek/deepseek-pro-latest
+model: opencode-go/deepseek-v4-pro
 permission:
   edit: deny
 ---
