@@ -185,7 +185,7 @@
       <button data-window="30" class="selected">30 days</button>
       <button data-window="90">90 days</button>
     </div>
-    <form method="post" action="/logout">
+    <form method="post" action="logout" id="logout-form">
       <button type="submit" class="muted">logout</button>
     </form>
   </header>
@@ -215,6 +215,11 @@
 <script>
 "use strict";
 
+// Same-origin URLs are relative to the page's mount point, so the app works
+// both at "/" and behind a reverse proxy at "/picker" (with or without a
+// trailing slash; the proxy may or may not strip the prefix).
+const BASE = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
+
 const state = {
   window: 30,
   albums: [],        // rows from GET /api/albums
@@ -235,6 +240,12 @@ const el = {
   shuffle: document.getElementById("shuffle"),
   banner: document.getElementById("banner"),
 };
+
+document.getElementById("logout-form").action = `${BASE}logout`;
+
+function loginAgainLink() {
+  return `<a href="${BASE}">log in again</a>`;
+}
 
 function utcTitle() {
   const d = new Date();
@@ -283,8 +294,8 @@ async function loadAlbums() {
   el.loading.textContent = "Loading albums…";
   let data;
   try {
-    const res = await fetch(`/api/albums?window=${state.window}`);
-    if (res.status === 401) { showBanner("err", "Session expired — <a href='/'>log in again</a>."); return; }
+    const res = await fetch(`${BASE}api/albums?window=${state.window}`);
+    if (res.status === 401) { showBanner("err", `Session expired — ${loginAgainLink()}.`); return; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     data = await res.json();
   } catch (err) {
@@ -367,7 +378,7 @@ async function toggleExpand(albumId) {
   renderList();
   if (!state.tracks[albumId]) {
     try {
-      const res = await fetch(`/api/albums/${encodeURIComponent(albumId)}/tracks`);
+      const res = await fetch(`${BASE}api/albums/${encodeURIComponent(albumId)}/tracks`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       state.tracks[albumId] = data.tracks || [];
@@ -533,13 +544,13 @@ el.generate.addEventListener("click", async () => {
   el.generate.disabled = true;
   el.generate.textContent = "Generating…";
   try {
-    const res = await fetch("/api/generate", {
+    const res = await fetch(`${BASE}api/generate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, album_ids: state.selected }),
     });
     if (res.status === 401) {
-      showBanner("err", "Session expired — <a href='/'>log in again</a>.");
+      showBanner("err", `Session expired — ${loginAgainLink()}.`);
       return;
     }
     if (!res.ok) {

@@ -137,6 +137,7 @@ class Settings:
     spotify_username: str | None
     folder_sync_headless: bool
     picker_password: str | None
+    picker_url_prefix: str
 
 
 def get_settings() -> Settings:
@@ -157,6 +158,9 @@ def get_settings() -> Settings:
         # Optional convenience gate for the `picker` web app (see picker.py).
         # None/empty disables the login requirement entirely.
         picker_password=os.getenv("PICKER_PASSWORD") or None,
+        # Mount prefix the picker web app also answers under (e.g. "/picker"
+        # behind `tailscale serve`); empty disables prefix handling.
+        picker_url_prefix=os.getenv("PICKER_URL_PREFIX", "/picker"),
     )
 
 

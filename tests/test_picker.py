@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import db as db_module
@@ -216,12 +218,22 @@ def _seed_db(listens: list[dict]) -> db_module.Database:
 
 
 def _make_client(
-    db: db_module.Database, spotify: FakeSpotify, *, password: str | None = ""
+    db: db_module.Database,
+    spotify: FakeSpotify,
+    *,
+    password: str | None = "",
+    prefix: str | None = "",
 ) -> TestClient:
     # An explicit `password=""` disables the picker gate for this app instance
     # regardless of the ambient environment, so API tests are hermetic even when
-    # the real `.env` sets PICKER_PASSWORD.
-    app = picker.create_app(db=db, spotify_factory=lambda: spotify, password=password)
+    # the real `.env` sets PICKER_PASSWORD. An explicit `prefix=""` does the same
+    # for PICKER_URL_PREFIX.
+    app = picker.create_app(
+        db=db,
+        spotify_factory=lambda: spotify,
+        password=password,
+        prefix=prefix,
+    )
     return TestClient(app)
 
 
@@ -345,7 +357,7 @@ def test_auth_gate_blocks_unauth_and_allows_login() -> None:
     # depends on the ambient environment (no .env / env var needed or read).
     db = _seed_db(_recent_listens(3))
     spotify = FakeSpotify({}, uri_to_album={})
-    app = picker.create_app(db=db, spotify_factory=lambda: spotify, password="secret")
+    app = picker.create_app(db=db, spotify_factory=lambda: spotify, password="secret", prefix="")
     client = TestClient(app)
 
     # Unauthenticated API -> 401.
@@ -397,3 +409,309 @@ def _cookie_value(resp) -> str:
         if part.strip().startswith("picker_session="):
             return part.strip().split("=", 1)[1]
     raise AssertionError("no picker_session cookie in response")
+
+
+# --- mount prefix (reverse proxy under /picker) --------------------------
+
+
+def test_prefix_serves_page_and_api_as_root() -> None:
+    db = _seed_db(_two_album_listens())
+    spotify = FakeSpotify({}, uri_to_album={})
+    client = _make_client(db, spotify, prefix="/picker")
+
+    root = client.get("/")
+    without_slash = client.get("/picker")
+    with_slash = client.get("/picker/")
+    assert root.status_code == 200
+    assert without_slash.status_code == 200
+    assert with_slash.status_code == 200
+    assert "Songipy Picker" in root.text
+    assert without_slash.text == root.text
+    assert with_slash.text == root.text
+
+    root_api = client.get("/api/albums?window=7")
+    prefix_api = client.get("/picker/api/albums?window=7")
+    assert root_api.status_code == 200
+    assert prefix_api.status_code == 200
+    assert prefix_api.json() == root_api.json()
+
+
+def test_prefix_handles_tracks_route() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify(
+        {"album-A": [_track("spotify:track:x0", 1, 1)]},
+        uri_to_album={"spotify:track:r0": "album-A"},
+    )
+    client = _make_client(db, spotify, prefix="/picker")
+    assert client.get("/picker/api/albums/album-A/tracks").json() == {
+        "tracks": [
+            {
+                "uri": "spotify:track:x0",
+                "name": "",
+                "artist": "",
+                "disc_number": 1,
+                "track_number": 1,
+            }
+        ]
+    }
+
+
+def test_prefix_disabled_leaves_unprefixed_routes_only() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), prefix="")
+
+    assert client.get("/").status_code == 200
+    assert client.get("/api/albums").status_code == 200
+    assert client.get("/picker").status_code == 404
+    assert client.get("/picker/").status_code == 404
+    assert client.get("/picker/api/albums").status_code == 404
+
+
+def test_prefixed_login_and_logout_redirect_to_mount_point() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), password="secret", prefix="/picker")
+
+    login = client.post("/picker/login", data={"password": "secret"}, follow_redirects=False)
+    assert login.status_code == 303
+    assert login.headers["location"] == "/picker/"
+
+    logout = client.post("/picker/logout", follow_redirects=False)
+    assert logout.status_code == 303
+    assert logout.headers["location"] == "/picker/"
+
+
+def test_unprefixed_login_and_logout_redirect_to_root() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), password="secret", prefix="/picker")
+
+    login = client.post("/login", data={"password": "secret"}, follow_redirects=False)
+    assert login.status_code == 303
+    assert login.headers["location"] == "/"
+
+    logout = client.post("/logout", follow_redirects=False)
+    assert logout.status_code == 303
+    assert logout.headers["location"] == "/"
+
+
+def test_login_redirect_falls_back_to_same_origin_referer() -> None:
+    # Case B: the proxy stripped /picker before forwarding, so the backend
+    # cannot see the mount. The Referer (the page that submitted the form)
+    # tells us where to land.
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), password="secret", prefix="/picker")
+
+    resp = client.post(
+        "/login",
+        data={"password": "secret"},
+        headers={"referer": "http://testserver/picker"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/picker"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("picker", "/picker"),
+        ("/picker/", "/picker"),
+        ("/", ""),
+        ("", ""),
+        (None, ""),
+        ("  /picker/  ", "/picker"),
+    ],
+)
+def test_normalize_prefix_variants(raw: str | None, expected: str) -> None:
+    assert picker._normalize_prefix(raw) == expected
+
+
+def test_prefix_does_not_match_partial_segment() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), prefix="/picker")
+    assert client.get("/pickerx/api/albums").status_code == 404
+
+
+def test_trailing_slash_requests_match_canonical_under_prefix() -> None:
+    db = _seed_db(_two_album_listens())
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), prefix="/picker")
+
+    canonical = client.get("/picker/api/albums?window=7", follow_redirects=False)
+    slashed = client.get("/picker/api/albums/?window=7", follow_redirects=False)
+    assert slashed.status_code == canonical.status_code == 200
+    assert slashed.json() == canonical.json()
+
+    root_canonical = client.get("/api/albums?window=7", follow_redirects=False)
+    root_slashed = client.get("/api/albums/?window=7", follow_redirects=False)
+    assert root_slashed.status_code == root_canonical.status_code == 200
+    assert root_slashed.json() == root_canonical.json()
+
+    # The mount root keeps its slash and still serves the page (never a 307).
+    page = client.get("/picker/", follow_redirects=False)
+    assert page.status_code == 200
+    assert "Songipy Picker" in page.text
+    assert page.text == client.get("/", follow_redirects=False).text
+
+
+def test_trailing_slash_login_matches_canonical_under_prefix() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), password="secret", prefix="/picker")
+
+    canonical = client.post("/picker/login", data={"password": "secret"}, follow_redirects=False)
+    slashed = client.post("/picker/login/", data={"password": "secret"}, follow_redirects=False)
+    assert slashed.status_code == canonical.status_code == 303
+    assert slashed.headers["location"] == canonical.headers["location"] == "/picker/"
+
+
+def test_trailing_slash_requests_work_with_prefix_disabled() -> None:
+    db = _seed_db(_two_album_listens())
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), prefix="")
+
+    canonical = client.get("/api/albums?window=7", follow_redirects=False)
+    slashed = client.get("/api/albums/?window=7", follow_redirects=False)
+    assert slashed.status_code == canonical.status_code == 200
+    assert slashed.json() == canonical.json()
+
+    gated = _make_client(
+        _seed_db(_two_album_listens()),
+        FakeSpotify({}, uri_to_album={}),
+        password="secret",
+        prefix="",
+    )
+    canonical_login = gated.post("/login", data={"password": "secret"}, follow_redirects=False)
+    slashed_login = gated.post("/login/", data={"password": "secret"}, follow_redirects=False)
+    assert slashed_login.status_code == canonical_login.status_code == 303
+    assert slashed_login.headers["location"] == canonical_login.headers["location"] == "/"
+
+
+class _PinnedRootPathMiddleware:
+    """Test ASGI middleware that presets ``root_path`` like an upstream proxy."""
+
+    def __init__(self, app, root_path: str) -> None:
+        self.app = app
+        self.root_path = root_path
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            scope = dict(scope)
+            scope["root_path"] = self.root_path
+        await self.app(scope, receive, send)
+
+
+def test_preset_root_path_is_not_double_appended() -> None:
+    db = _seed_db(_recent_listens(3))
+    app = picker.create_app(
+        db=db,
+        spotify_factory=lambda: FakeSpotify({}, uri_to_album={}),
+        password="secret",
+        prefix="/picker",
+    )
+    # Added after create_app's normalizer, so it runs first (outermost).
+    app.add_middleware(_PinnedRootPathMiddleware, root_path="/picker")
+    client = TestClient(app)
+
+    resp = client.post("/picker/login", data={"password": "secret"}, follow_redirects=False)
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/picker/"
+
+
+def test_prefixed_generate_matches_unprefixed() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify(
+        {"album-A": [_track("spotify:track:x0", 1, 1)]},
+        uri_to_album={"spotify:track:r0": "album-A"},
+    )
+    client = _make_client(db, spotify, prefix="/picker")
+    body = {"title": "Picks", "album_ids": ["album-A"]}
+
+    root = client.post("/api/generate", json=body)
+    prefixed = client.post("/picker/api/generate", json=body)
+    assert prefixed.status_code == root.status_code == 200
+    assert prefixed.json() == root.json()
+
+
+def test_env_prefix_is_honored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PICKER_URL_PREFIX", "/envpicker")
+    db = _seed_db(_recent_listens(3))
+    app = picker.create_app(
+        db=db,
+        spotify_factory=lambda: FakeSpotify({}, uri_to_album={}),
+        password="",
+    )
+    client = TestClient(app)
+
+    assert client.get("/envpicker/", follow_redirects=False).status_code == 200
+    assert client.get("/picker/").status_code == 404
+
+
+def test_env_prefix_empty_disables_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PICKER_URL_PREFIX", "")
+    db = _seed_db(_recent_listens(3))
+    app = picker.create_app(
+        db=db,
+        spotify_factory=lambda: FakeSpotify({}, uri_to_album={}),
+        password="",
+    )
+    client = TestClient(app)
+
+    assert client.get("/").status_code == 200
+    assert client.get("/picker/").status_code == 404
+
+
+def test_login_redirect_accepts_cross_host_referer_path() -> None:
+    # Case B behind a proxy that rewrites Host: the path is still usable.
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), password="secret", prefix="/picker")
+
+    resp = client.post(
+        "/login",
+        data={"password": "secret"},
+        headers={"referer": "https://rewritten-host/picker/"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/picker/"
+
+
+@pytest.mark.parametrize(
+    "referer",
+    [
+        "//evil.example/picker",
+        "https://rewritten-host//evil",
+        "/\\evil",
+        "not-a-path",
+        "",
+    ],
+)
+def test_login_redirect_rejects_unsafe_referers(referer: str) -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, FakeSpotify({}, uri_to_album={}), password="secret", prefix="/picker")
+
+    resp = client.post(
+        "/login",
+        data={"password": "secret"},
+        headers={"referer": referer},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/"
+
+
+# --- static regression guard --------------------------------------------
+
+
+def test_picker_pages_use_no_root_absolute_same_origin_urls() -> None:
+    html_path = Path(__file__).resolve().parents[1] / "src" / "app" / "static" / "picker.html"
+    html = html_path.read_text(encoding="utf-8")
+
+    for pattern in (
+        'action="/',
+        "action='/",
+        'fetch("/',
+        "fetch(`/",
+        'href="/',
+        "href='/",
+    ):
+        assert pattern not in html, f"root-absolute same-origin reference: {pattern}"
+
+    assert 'action="/login"' not in picker.LOGIN_FORM
+    assert 'action="/logout"' not in html

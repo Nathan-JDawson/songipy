@@ -21,10 +21,12 @@ import secrets
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app import api, auth, config, library, picker_logic, playlists
 from app import db as db_module
@@ -54,13 +56,22 @@ LOGIN_FORM = """<!doctype html>
     </style>
   </head>
   <body>
-    <form method="post" action="/login">
+    <form method="post" action="login" id="login-form">
       <h1>Songipy Picker</h1>
       <label for="password">Password</label>
       <input type="password" id="password" name="password" autofocus
              autocomplete="current-password">
       <button type="submit">Unlock</button>
     </form>
+    <script>
+      // Post back to the page's current mount point (e.g. "/" or "/picker/")
+      // regardless of whether a reverse proxy strips the prefix.
+      (function () {
+        var path = location.pathname;
+        var base = path.endsWith("/") ? path : path + "/";
+        document.getElementById("login-form").action = base + "login";
+      })();
+    </script>
   </body>
 </html>
 """
@@ -189,11 +200,113 @@ class GenerateRequest(BaseModel):
     album_ids: list[str]
 
 
+def _normalize_prefix(raw: str | None) -> str:
+    """Return a canonical mount prefix such as ``/picker``; ``""`` disables it."""
+    if not raw:
+        return ""
+    prefix = raw.strip()
+    if not prefix or prefix == "/":
+        return ""
+    if not prefix.startswith("/"):
+        prefix = "/" + prefix
+    return prefix.rstrip("/")
+
+
+class _NormalizePathMiddleware:
+    """Normalize the mount prefix and trailing slashes before routing.
+
+    A reverse proxy (Tailscale Serve, in production) may or may not strip the
+    mount prefix before forwarding, so ``/picker/api/albums`` and
+    ``/api/albums`` must both reach the same routes. This rewrites a matching
+    prefix away from ``scope["path"]`` and records it (idempotently) in
+    ``root_path`` so redirects point back at the external mount point.
+
+    Non-root paths also lose trailing slashes so ``/api/albums/`` matches the
+    canonical route directly instead of Starlette issuing a 307 whose
+    ``Location`` drops the mount prefix and escapes the proxy.
+    """
+
+    def __init__(self, app: ASGIApp, prefix: str) -> None:
+        self.app = app
+        self.prefix = prefix
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "") or ""
+        raw_path = scope.get("raw_path")
+        root_path = scope.get("root_path", "") or ""
+        changed = False
+
+        if self.prefix and (path == self.prefix or path.startswith(self.prefix + "/")):
+            path = path[len(self.prefix) :] or "/"
+            if raw_path is not None:
+                raw_path = raw_path[len(self.prefix) :] or b"/"
+            # Idempotent: an upstream proxy may already have set root_path to
+            # the mount prefix, which must not become "/picker/picker".
+            root = root_path.rstrip("/")
+            if not root.endswith(self.prefix):
+                root += self.prefix
+            root_path = root
+            changed = True
+
+        if len(path) > 1 and path.endswith("/"):
+            path = path.rstrip("/") or "/"
+            if raw_path is not None:
+                raw_path = raw_path.rstrip(b"/") or b"/"
+            changed = True
+
+        if changed:
+            scope = dict(scope)
+            scope["path"] = path
+            scope["root_path"] = root_path
+            if raw_path is not None:
+                scope["raw_path"] = raw_path
+        await self.app(scope, receive, send)
+
+
+def _mount_root(request: Request) -> str:
+    """Return the request's external mount prefix (``""`` at the root)."""
+    return (request.scope.get("root_path") or "").rstrip("/")
+
+
+def _referer_path(referer: str | None) -> str | None:
+    """Return a safe page path from a ``Referer`` header, or ``None``.
+
+    The value is only ever used as a relative redirect path, so a cross-host
+    Referer is fine (some proxies rewrite ``Host``). Scheme-relative (``//…``)
+    and backslash forms are rejected because browsers normalize them into
+    protocol-relative URLs.
+    """
+    if not referer or referer.startswith("//"):
+        return None
+    path = urlsplit(referer).path
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        return None
+    return path
+
+
+def _redirect_target(request: Request) -> str:
+    """Return the page URL to land on after login/logout.
+
+    Prefer the mount prefix recorded by :class:`_NormalizePathMiddleware`. When
+    a proxy stripped the prefix before forwarding we cannot see it, so fall back
+    to the ``Referer`` (the page that submitted the form), and finally to ``/``.
+    """
+    root = _mount_root(request)
+    if root:
+        return f"{root}/"
+    return _referer_path(request.headers.get("referer")) or "/"
+
+
 def create_app(
     *,
     db: db_module.Database | None = None,
     spotify_factory: Callable[[], Any] | None = None,
     password: str | None = None,
+    prefix: str | None = None,
 ) -> FastAPI:
     """Build the picker FastAPI app.
 
@@ -205,14 +318,22 @@ def create_app(
     pass ``""`` to disable the gate or a value to enable it regardless of the
     environment. ``None`` (the default) keeps the ambient behavior: the gate is
     enabled iff ``PICKER_PASSWORD`` is set.
+
+    *prefix* overrides the ``PICKER_URL_PREFIX`` mount prefix (default
+    ``/picker``): routes then answer both at ``/`` and under ``<prefix>/``.
+    Pass ``""`` to disable prefix handling for this app instance; ``None`` (the
+    default) keeps the ambient ``PICKER_URL_PREFIX`` value.
     """
     database = db if db is not None else _open_default_db()
     get_spotify = spotify_factory or _default_spotify_factory
-    gate_password = password if password is not None else config.get_settings().picker_password
+    settings = config.get_settings()
+    gate_password = password if password is not None else settings.picker_password
+    mount_prefix = _normalize_prefix(prefix if prefix is not None else settings.picker_url_prefix)
     # In-process cache so repeated track-list expands don't refetch Spotify.
     track_cache: dict[str, list[dict]] = {}
 
     app = FastAPI(title="Songipy Album Picker")
+    app.add_middleware(_NormalizePathMiddleware, prefix=mount_prefix)
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> str:
@@ -223,19 +344,19 @@ def create_app(
         return _load_picker_html()
 
     @app.post("/login")
-    def login(password: str = Form(...)) -> RedirectResponse:
+    def login(request: Request, password: str = Form(...)) -> RedirectResponse:
         expected = gate_password or ""
         if not expected or not hmac.compare_digest(password.encode(), expected.encode()):
             raise HTTPException(status_code=401, detail="Invalid password")
         nonce = secrets.token_hex(16)
         token = f"{nonce}:{_sign(nonce, gate_password)}"
-        response = RedirectResponse("/", status_code=303)
+        response = RedirectResponse(_redirect_target(request), status_code=303)
         response.set_cookie(COOKIE_NAME, token, httponly=True, samesite="lax")
         return response
 
     @app.post("/logout")
-    def logout() -> RedirectResponse:
-        response = RedirectResponse("/", status_code=303)
+    def logout(request: Request) -> RedirectResponse:
+        response = RedirectResponse(_redirect_target(request), status_code=303)
         response.delete_cookie(COOKIE_NAME)
         return response
 

@@ -57,6 +57,7 @@ uv run python -m app import "path\to\MyData.zip"
 | `GENRE_TRACK_SELECTION` | `sync-genres` track-selection mode: `all` (no dedupe), `listened` (rank by local listen stats), `popular` (rank by track popularity) | `listened` |
 | `GENRE_MAX_TRACKS_PER_ALBUM` | Max tracks one album may contribute to a genre playlist (`listened`/`popular` modes) | `5` |
 | `PICKER_PASSWORD` | Optional convenience gate for the `picker` web app; unset/empty disables the login requirement | — |
+| `PICKER_URL_PREFIX` | Subpath the `picker` app also answers under (reverse-proxy mount point); empty disables prefix handling | `/picker` |
 
 ## Usage
 
@@ -130,7 +131,49 @@ uv run python -m app picker --port 9000 --host 127.0.0.1
 - Pick whole albums, reorder them (drag-and-drop, or ↑/↓ on touch), shuffle the *album* order, and preview each album's full tracklist. The playlist title is editable and defaults to `Album picks YYYY-MM-DD HH:MM` (UTC).
 - **Generate** always creates a **new** public playlist in your account. The resulting playlist is **not** `Songipy/`-prefixed, so `organize` won't file it and `prune` won't clean it up — that's intentional: picks are user-curated one-offs.
 - **Auth**: optional `PICKER_PASSWORD`. When set, the page shows a one-time login and all `/api/*` routes return `401` without a session cookie. It is an *inconvenience* gate for a trusted LAN (plain HTTP), not real security; leave it unset for local convenience.
+- **URLs**: a manual run serves `http://127.0.0.1:8765` and `http://<host>:8765` (it binds `0.0.0.0` by default). On the server it is also exposed to the tailnet at `https://vmi3640480.tailfa15d9.ts.net/picker` through Tailscale Serve — that URL is **Tailscale-only**, so every device that opens it must be on the tailnet.
+- **Subpath-safe**: `PICKER_URL_PREFIX` (default `/picker`) makes the app answer both at the root and under the prefix, so it keeps working whether the reverse proxy strips the prefix before forwarding or not. Set it to `""` to disable prefix handling. Trailing-slash requests (e.g. `/picker/api/albums/`) are normalized to the canonical route rather than answered with a slash-redirect, so a proxy-mounted `Location` can never escape the mount.
 - **Local-only**: the app needs a live Spotify session (via the normal auth/refresh-token flow) and serves an interactive page, so it must **never** be added to the GitHub Actions poll workflow.
+
+### Always-on hosting (systemd user service)
+
+Run the picker as a systemd **user** service so it survives reboots and Paseo/session resets. Put the unit at `~/.config/systemd/user/songipy-picker.service` with exactly this content:
+
+```
+[Unit]
+Description=Songipy album picker web app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/home/nathan/dev/songipy
+ExecStart=/home/nathan/dev/songipy/.venv/bin/python -m app picker --host 127.0.0.1 --port 8765
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Enable it once (and allow it to start without an active login session):
+
+```bash
+loginctl enable-linger $USER
+systemctl --user daemon-reload
+systemctl --user enable --now songipy-picker
+```
+
+The service binds `127.0.0.1`, so it is reachable only through the Tailscale proxy. A manual `uv run python -m app picker` keeps its default `0.0.0.0` binding.
+
+### Tailscale Serve (tailnet-only)
+
+One-time setup on the server:
+
+```bash
+tailscale serve --bg --https=443 --set-path=/picker http://127.0.0.1:8765
+```
+
+The first run prompts you to enable HTTPS for the tailnet — follow the `login.tailscale.com` link it prints. This exposes the picker at `https://vmi3640480.tailfa15d9.ts.net/picker` to tailnet devices only. Undo it with `tailscale serve reset`.
 
 ## Pruning generated playlists (`prune`)
 
