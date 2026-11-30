@@ -162,10 +162,22 @@ class FakeSpotify:
     with realistic ids.
     """
 
-    def __init__(self, album_tracks: dict[str, list[dict]], uri_to_album: dict[str, str]) -> None:
+    def __init__(
+        self,
+        album_tracks: dict[str, list[dict]],
+        uri_to_album: dict[str, str],
+        saved_albums: list[dict] | tuple[dict, ...] = (),
+    ) -> None:
         self._album_tracks = album_tracks
         self.uri_to_album = uri_to_album
-        self.calls = {"tracks": [], "album_tracks": [], "created": [], "added": []}
+        self._saved_albums = list(saved_albums)
+        self.calls = {
+            "tracks": [],
+            "album_tracks": [],
+            "created": [],
+            "added": [],
+            "saved_albums": [],
+        }
 
     def me(self) -> dict:
         return {"id": "user-1"}
@@ -201,6 +213,14 @@ class FakeSpotify:
             next_url = "https://api.spotify.com/v1/albums/x/tracks?next"
         return {"items": page, "next": next_url}
 
+    def current_user_saved_albums(self, limit: int = 50, offset: int = 0) -> dict:
+        self.calls["saved_albums"].append((limit, offset))
+        page = self._saved_albums[offset : offset + limit]
+        next_url = None
+        if offset + len(page) < len(self._saved_albums):
+            next_url = "https://api.spotify.com/v1/me/albums?next"
+        return {"items": page, "next": next_url}
+
     def user_playlist_create(self, user_id: str, name: str, public: bool) -> dict:
         self.calls["created"].append((user_id, name, public))
         return {"id": "pl-1"}
@@ -223,6 +243,7 @@ def _make_client(
     *,
     password: str | None = "",
     prefix: str | None = "",
+    saved_albums_cache_ttl: float = 120.0,
 ) -> TestClient:
     # An explicit `password=""` disables the picker gate for this app instance
     # regardless of the ambient environment, so API tests are hermetic even when
@@ -233,6 +254,7 @@ def _make_client(
         spotify_factory=lambda: spotify,
         password=password,
         prefix=prefix,
+        saved_albums_cache_ttl=saved_albums_cache_ttl,
     )
     return TestClient(app)
 
@@ -254,6 +276,28 @@ def _two_album_listens() -> list[dict]:
         _listen("Album B", f"spotify:track:b{i}", _iso(now - timedelta(days=2))) for i in range(3)
     ]
     return listens
+
+
+def _saved_item(
+    album_id: str,
+    added_at: str,
+    *,
+    name: str | None = None,
+    artists: tuple[str, ...] = ("Artist",),
+    tracks: int = 12,
+    cover: str | None = None,
+) -> dict:
+    """Build one ``current_user_saved_albums`` wrapper item."""
+    return {
+        "added_at": added_at,
+        "album": {
+            "id": album_id,
+            "name": name or album_id,
+            "artists": [{"name": artist} for artist in artists],
+            "images": [{"url": cover}] if cover else [],
+            "total_tracks": tracks,
+        },
+    }
 
 
 def test_generate_creates_public_playlist_no_songipy_prefix_exact_order() -> None:
@@ -347,6 +391,367 @@ def test_generate_requires_albums() -> None:
     client = _make_client(db, FakeSpotify({}, uri_to_album={}))
     resp = client.post("/api/generate", json={"title": "Picks", "album_ids": []})
     assert resp.status_code == 400
+
+
+# --- saved-album (library) source ----------------------------------------
+
+
+def test_added_at_in_window_accepts_iso_variants() -> None:
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    for added_at in (
+        "2026-11-20T00:00:00Z",
+        "2026-11-20T00:00:00+00:00",
+        "2026-11-20T00:00:00.123456Z",
+    ):
+        assert picker_logic.added_at_in_window(added_at, window_days=30, now=now) is True
+
+
+def test_added_at_in_window_rejects_bad_or_outside() -> None:
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    for added_at in (None, "", "not-a-date", "2026-01-01T00:00:00Z"):
+        assert picker_logic.added_at_in_window(added_at, window_days=30, now=now) is False
+
+
+def test_added_at_in_window_includes_exact_cutoff() -> None:
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    cutoff = now - timedelta(days=30)
+    assert picker_logic.added_at_in_window(_iso(cutoff), window_days=30, now=now) is True
+    assert (
+        picker_logic.added_at_in_window(
+            _iso(cutoff - timedelta(microseconds=1)), window_days=30, now=now
+        )
+        is False
+    )
+
+
+def test_group_saved_albums_filters_sorts_and_extracts_fields() -> None:
+    now = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+    items = [
+        _saved_item("old", "2026-10-01T00:00:00Z"),
+        _saved_item(
+            "new",
+            "2026-11-24T00:00:00Z",
+            name="New Album",
+            artists=("A", "B"),
+            tracks=9,
+            cover="http://c/new.png",
+        ),
+        _saved_item("mid", "2026-11-20T00:00:00Z"),
+        {"added_at": "2026-11-24T00:00:00Z", "album": {"name": "No Id"}},
+        {"added_at": "2026-11-24T00:00:00Z"},
+    ]
+
+    entries = picker_logic.group_saved_albums(items, window_days=30, now=now)
+    assert [entry.album_id for entry in entries] == ["new", "mid"]
+    first = entries[0]
+    assert first.name == "New Album"
+    assert first.artist == "A, B"
+    assert first.cover_url == "http://c/new.png"
+    assert first.total_tracks == 9
+    assert first.added_at == "2026-11-24T00:00:00Z"
+
+    wider = picker_logic.group_saved_albums(items, window_days=90, now=now)
+    assert [entry.album_id for entry in wider] == ["new", "mid", "old"]
+
+
+def test_merge_rows_prefers_listened_dedupes_and_sorts() -> None:
+    listened = [
+        {
+            "album_id": "dup",
+            "name": "Dup listened",
+            "last_played_at": "2026-11-20T00:00:00Z",
+            "added_at": None,
+            "source": "listened",
+            "recency_at": "2026-11-20T00:00:00Z",
+        },
+        {
+            "album_id": "played",
+            "name": "Played",
+            "last_played_at": "2026-11-10T00:00:00Z",
+            "added_at": None,
+            "source": "listened",
+            "recency_at": "2026-11-10T00:00:00Z",
+        },
+    ]
+    library = [
+        {
+            "album_id": "dup",
+            "name": "Dup saved",
+            "last_played_at": None,
+            "added_at": "2026-11-24T00:00:00Z",
+            "source": "library",
+            "recency_at": "2026-11-24T00:00:00Z",
+        },
+        {
+            "album_id": "saved",
+            "name": "Saved",
+            "last_played_at": None,
+            "added_at": "2026-11-23T00:00:00Z",
+            "source": "library",
+            "recency_at": "2026-11-23T00:00:00Z",
+        },
+    ]
+
+    merged = picker_logic.merge_rows_by_recency(listened, library)
+    assert [row["album_id"] for row in merged] == ["saved", "dup", "played"]
+    assert merged[1]["source"] == "listened"
+    assert merged[1]["name"] == "Dup listened"
+    assert all("recency_at" not in row for row in merged)
+
+
+def test_merge_rows_caps_at_limit_keeping_newest() -> None:
+    base = datetime(2026, 11, 1, tzinfo=UTC)
+    rows = [{"album_id": f"a{i}", "recency_at": _iso(base + timedelta(hours=i))} for i in range(60)]
+    merged = picker_logic.merge_rows_by_recency([], rows, limit=5)
+    assert [row["album_id"] for row in merged] == ["a59", "a58", "a57", "a56", "a55"]
+
+
+def test_merge_rows_unparseable_recency_sorts_last() -> None:
+    rows = [
+        {"album_id": "bad", "recency_at": "not-a-date"},
+        {"album_id": "good", "recency_at": "2026-11-20T00:00:00Z"},
+    ]
+    merged = picker_logic.merge_rows_by_recency([], rows)
+    assert [row["album_id"] for row in merged] == ["good", "bad"]
+
+
+def test_api_albums_includes_zero_listen_library_album() -> None:
+    added_at = _iso(datetime.now(UTC) - timedelta(days=2))
+    db = _seed_db([])
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={},
+        saved_albums=[
+            _saved_item(
+                "saved-1",
+                added_at,
+                name="Saved One",
+                artists=("A", "B"),
+                tracks=10,
+                cover="http://c/1.png",
+            )
+        ],
+    )
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=30").json()["albums"]
+    assert rows == [
+        {
+            "album_id": "saved-1",
+            "name": "Saved One",
+            "artist": "A, B",
+            "cover_url": "http://c/1.png",
+            "track_count": 10,
+            "last_played_at": None,
+            "added_at": added_at,
+            "source": "library",
+        }
+    ]
+    # Library metadata comes from the saved-album object, not the tracks API.
+    assert spotify.calls["tracks"] == []
+
+
+def test_api_albums_library_respects_window() -> None:
+    added_at = _iso(datetime.now(UTC) - timedelta(days=40))
+    db = _seed_db([])
+    spotify = FakeSpotify({}, uri_to_album={}, saved_albums=[_saved_item("old", added_at)])
+    client = _make_client(db, spotify)
+
+    assert client.get("/api/albums?window=30").json()["albums"] == []
+    rows = client.get("/api/albums?window=90").json()["albums"]
+    assert [row["album_id"] for row in rows] == ["old"]
+    assert rows[0]["source"] == "library"
+
+
+def test_album_played_40d_ago_but_saved_2d_ago_is_library_in_30d_window() -> None:
+    now = datetime.now(UTC)
+    added_at = _iso(now - timedelta(days=2))
+    listens = [
+        _listen("Old Album", f"spotify:track:o{i}", _iso(now - timedelta(days=40)))
+        for i in range(3)
+    ]
+    db = _seed_db(listens)
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:o{i}": "album-old" for i in range(3)},
+        saved_albums=[_saved_item("album-old", added_at, name="Old Album")],
+    )
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=30").json()["albums"]
+    assert len(rows) == 1
+    assert rows[0]["album_id"] == "album-old"
+    assert rows[0]["source"] == "library"
+    assert rows[0]["last_played_at"] is None
+    assert rows[0]["added_at"] == added_at
+
+
+def test_api_albums_dedupes_listened_over_library() -> None:
+    db = _seed_db(_two_album_listens())
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={
+            f"spotify:track:{letter}{i}": f"album-{letter.upper()}"
+            for letter in "ab"
+            for i in range(3)
+        },
+        saved_albums=[_saved_item("album-A", _iso(datetime.now(UTC) - timedelta(days=1)))],
+    )
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=7").json()["albums"]
+    album_a_rows = [row for row in rows if row["album_id"] == "album-A"]
+    assert len(album_a_rows) == 1
+    assert album_a_rows[0]["source"] == "listened"
+    assert album_a_rows[0]["added_at"] is None
+    assert album_a_rows[0]["last_played_at"] is not None
+
+
+def test_api_albums_merges_by_recency() -> None:
+    now = datetime.now(UTC)
+    listens = [
+        _listen("Album A", f"spotify:track:a{i}", _iso(now - timedelta(days=3))) for i in range(3)
+    ]
+    db = _seed_db(listens)
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:a{i}": "album-A" for i in range(3)},
+        saved_albums=[_saved_item("saved-1", _iso(now - timedelta(days=1)))],
+    )
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=7").json()["albums"]
+    assert [row["album_id"] for row in rows] == ["saved-1", "album-A"]
+
+
+def test_saved_albums_paging_stops_at_first_out_of_window_item() -> None:
+    now = datetime.now(UTC)
+    recent = _iso(now - timedelta(days=1))
+    old = _iso(now - timedelta(days=40))
+    items = [_saved_item(f"new{i}", recent) for i in range(60)]
+    items.append(_saved_item("old", old))
+    items += [_saved_item(f"after{i}", recent) for i in range(60)]
+
+    db = _seed_db([])
+    spotify = FakeSpotify({}, uri_to_album={}, saved_albums=items)
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=30").json()["albums"]
+    # Paging stops as soon as the out-of-window item is seen (page 3 never fetched).
+    assert spotify.calls["saved_albums"] == [(50, 0), (50, 50)]
+    assert len(rows) == 50  # MAX_ALBUMS cap
+    assert all(row["source"] == "library" for row in rows)
+
+
+def test_saved_albums_all_in_window_multipage_terminates() -> None:
+    now = datetime.now(UTC)
+    items = [_saved_item(f"a{i}", _iso(now - timedelta(days=1, seconds=i))) for i in range(60)]
+    db = _seed_db([])
+    spotify = FakeSpotify({}, uri_to_album={}, saved_albums=items)
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=30").json()["albums"]
+    # No out-of-window item, so paging ends via next=null after two pages.
+    assert spotify.calls["saved_albums"] == [(50, 0), (50, 50)]
+    assert len(rows) == 50  # MAX_ALBUMS cap
+
+
+class _AlwaysNextSpotify(FakeSpotify):
+    """A misbehaving client that ignores offset and always advertises ``next``."""
+
+    def __init__(self, saved_item: dict) -> None:
+        super().__init__({}, {})
+        self._item = saved_item
+
+    def current_user_saved_albums(self, limit: int = 50, offset: int = 0) -> dict:
+        self.calls["saved_albums"].append((limit, offset))
+        return {"items": [self._item], "next": "https://api.spotify.com/v1/me/albums?next"}
+
+
+def test_saved_albums_loop_guard_bounds_pages() -> None:
+    recent = _iso(datetime.now(UTC) - timedelta(days=1))
+    spotify = _AlwaysNextSpotify(_saved_item("loop", recent))
+    db = _seed_db([])
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=30").json()["albums"]
+    assert len(spotify.calls["saved_albums"]) == picker._MAX_SAVED_ALBUM_PAGES
+    assert [row["album_id"] for row in rows] == ["loop"]
+
+
+def test_generate_with_zero_listen_library_album() -> None:
+    added_at = _iso(datetime.now(UTC) - timedelta(days=2))
+    tracks = [_track(f"spotify:track:s{i}", 1, i + 1) for i in range(4)]
+    db = _seed_db([])
+    spotify = FakeSpotify(
+        {"saved-1": tracks}, uri_to_album={}, saved_albums=[_saved_item("saved-1", added_at)]
+    )
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=30").json()["albums"]
+    assert [row["album_id"] for row in rows] == ["saved-1"]
+
+    resp = client.post("/api/generate", json={"title": "Library", "album_ids": ["saved-1"]})
+    assert resp.status_code == 200
+    assert resp.json()["track_count"] == 4
+    assert spotify.calls["added"] == [("pl-1", [track["uri"] for track in tracks])]
+
+
+def test_saved_albums_cache_within_ttl() -> None:
+    db = _seed_db([])
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={},
+        saved_albums=[_saved_item("saved-1", _iso(datetime.now(UTC) - timedelta(days=1)))],
+    )
+    client = _make_client(db, spotify, saved_albums_cache_ttl=120.0)
+
+    client.get("/api/albums?window=30")
+    client.get("/api/albums?window=30")
+    assert len(spotify.calls["saved_albums"]) == 1
+
+
+def test_saved_albums_cache_disabled_with_zero_ttl() -> None:
+    db = _seed_db([])
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={},
+        saved_albums=[_saved_item("saved-1", _iso(datetime.now(UTC) - timedelta(days=1)))],
+    )
+    client = _make_client(db, spotify, saved_albums_cache_ttl=0)
+
+    client.get("/api/albums?window=30")
+    client.get("/api/albums?window=30")
+    assert len(spotify.calls["saved_albums"]) == 2
+
+
+def test_saved_albums_cache_ttl_expiry_and_per_window(monkeypatch) -> None:
+    class Clock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = Clock()
+    # Patch only the picker module's `time` reference, not the global module.
+    monkeypatch.setattr(picker, "time", clock)
+
+    db = _seed_db([])
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={},
+        saved_albums=[_saved_item("saved-1", _iso(datetime.now(UTC) - timedelta(days=1)))],
+    )
+    client = _make_client(db, spotify, saved_albums_cache_ttl=10.0)
+
+    client.get("/api/albums?window=7")
+    client.get("/api/albums?window=30")
+    client.get("/api/albums?window=7")  # still within TTL -> cached
+    assert spotify.calls["saved_albums"] == [(50, 0), (50, 0)]
+
+    clock.now += 11.0
+    client.get("/api/albums?window=7")  # expired -> refetch
+    assert spotify.calls["saved_albums"] == [(50, 0), (50, 0), (50, 0)]
 
 
 # --- auth gate -----------------------------------------------------------
@@ -710,6 +1115,8 @@ def test_picker_pages_use_no_root_absolute_same_origin_urls() -> None:
         "fetch(`/",
         'href="/',
         "href='/",
+        'src="/',
+        'new URL("/',
     ):
         assert pattern not in html, f"root-absolute same-origin reference: {pattern}"
 

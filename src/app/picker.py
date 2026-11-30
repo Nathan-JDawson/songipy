@@ -18,7 +18,9 @@ import hashlib
 import hmac
 import logging
 import secrets
+import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,6 +38,11 @@ logger = logging.getLogger(__name__)
 COOKIE_NAME = "picker_session"
 
 _HTML_DIR = Path(__file__).resolve().parent / "static"
+
+# Hard bound on saved-album paging: 40 pages × 50 items is far more than any
+# "newly added in window" listing needs, and keeps a misbehaving API (one that
+# ignores ``offset`` and always sets ``next``) from looping forever.
+_MAX_SAVED_ALBUM_PAGES = 40
 
 LOGIN_FORM = """<!doctype html>
 <html lang="en">
@@ -158,6 +165,44 @@ def _resolve_album_metadata(spotify: Any, track_uris: list[str]) -> dict[str, di
                 "total_tracks": album.get("total_tracks"),
             }
     return result
+
+
+def _fetch_recent_saved_albums(
+    spotify: Any, *, window_days: int, now: datetime | None = None
+) -> list[dict]:
+    """Return raw ``current_user_saved_albums`` items inside the window.
+
+    Spotify returns saved albums ordered by ``added_at`` descending, so the
+    first item outside the window (or with a missing/unparseable ``added_at``)
+    lets us stop paging early instead of walking the whole library. Paging is
+    also bounded by ``_MAX_SAVED_ALBUM_PAGES`` (and by the API's ``total`` when
+    present), so an API that ignores ``offset`` and always sets ``next`` cannot
+    loop forever.
+    """
+    items: list[dict] = []
+    offset = 0
+    pages = 0
+    while pages < _MAX_SAVED_ALBUM_PAGES:
+        pages += 1
+        page = api.call_with_retry(
+            spotify.current_user_saved_albums, limit=library.PAGE_SIZE, offset=offset
+        )
+        page_items = page.get("items", [])
+        if not page_items:
+            break
+        for item in page_items:
+            if not picker_logic.added_at_in_window(
+                item.get("added_at"), window_days=window_days, now=now
+            ):
+                return items
+            items.append(item)
+        offset += len(page_items)
+        total = page.get("total")
+        if isinstance(total, int) and offset >= total:
+            break
+        if not page.get("next"):
+            break
+    return items
 
 
 def _fetch_album_track_objects(spotify: Any, album_id: str) -> list[dict]:
@@ -307,6 +352,7 @@ def create_app(
     spotify_factory: Callable[[], Any] | None = None,
     password: str | None = None,
     prefix: str | None = None,
+    saved_albums_cache_ttl: float = 120.0,
 ) -> FastAPI:
     """Build the picker FastAPI app.
 
@@ -323,6 +369,9 @@ def create_app(
     ``/picker``): routes then answer both at ``/`` and under ``<prefix>/``.
     Pass ``""`` to disable prefix handling for this app instance; ``None`` (the
     default) keeps the ambient ``PICKER_URL_PREFIX`` value.
+
+    *saved_albums_cache_ttl* seconds caches the raw saved-albums pages per window
+    so window switching doesn't refetch the library; ``<= 0`` disables caching.
     """
     database = db if db is not None else _open_default_db()
     get_spotify = spotify_factory or _default_spotify_factory
@@ -331,6 +380,18 @@ def create_app(
     mount_prefix = _normalize_prefix(prefix if prefix is not None else settings.picker_url_prefix)
     # In-process cache so repeated track-list expands don't refetch Spotify.
     track_cache: dict[str, list[dict]] = {}
+    # window -> (monotonic fetch time, raw saved-album items)
+    saved_albums_cache: dict[int, tuple[float, list[dict]]] = {}
+
+    def cached_saved_albums(spotify: Any, window: int) -> list[dict]:
+        if saved_albums_cache_ttl > 0:
+            cached = saved_albums_cache.get(window)
+            if cached is not None and time.monotonic() - cached[0] < saved_albums_cache_ttl:
+                return cached[1]
+        fetched = _fetch_recent_saved_albums(spotify, window_days=window)
+        if saved_albums_cache_ttl > 0:
+            saved_albums_cache[window] = (time.monotonic(), fetched)
+        return fetched
 
     app = FastAPI(title="Songipy Album Picker")
     app.add_middleware(_NormalizePathMiddleware, prefix=mount_prefix)
@@ -374,8 +435,8 @@ def create_app(
         metadata = _resolve_album_metadata(
             spotify, [e.representative_track_uri for e in entries if e.representative_track_uri]
         )
+        listened_rows: list[dict] = []
         seen: set[str] = set()
-        rows: list[dict] = []
         for entry in entries:
             meta = metadata.get(entry.representative_track_uri)
             album_id = meta["album_id"] if meta else entry.key
@@ -384,27 +445,46 @@ def create_app(
             seen.add(album_id)
             if meta:
                 track_count = meta["total_tracks"] or entry.track_count
-                rows.append(
-                    {
-                        "album_id": album_id,
-                        "name": meta["name"] or entry.name,
-                        "artist": meta["artist"],
-                        "cover_url": meta["cover_url"],
-                        "track_count": track_count,
-                        "last_played_at": entry.last_played_at,
-                    }
-                )
+                name = meta["name"] or entry.name
+                artist = meta["artist"]
+                cover_url = meta["cover_url"]
             else:
-                rows.append(
-                    {
-                        "album_id": album_id,
-                        "name": entry.name,
-                        "artist": "",
-                        "cover_url": None,
-                        "track_count": entry.track_count,
-                        "last_played_at": entry.last_played_at,
-                    }
-                )
+                track_count = entry.track_count
+                name = entry.name
+                artist = ""
+                cover_url = None
+            listened_rows.append(
+                {
+                    "album_id": album_id,
+                    "name": name,
+                    "artist": artist,
+                    "cover_url": cover_url,
+                    "track_count": track_count,
+                    "last_played_at": entry.last_played_at,
+                    "added_at": None,
+                    "source": "listened",
+                    "recency_at": entry.last_played_at,
+                }
+            )
+
+        library_rows = [
+            {
+                "album_id": saved.album_id,
+                "name": saved.name,
+                "artist": saved.artist,
+                "cover_url": saved.cover_url,
+                "track_count": saved.total_tracks or 0,
+                "last_played_at": None,
+                "added_at": saved.added_at,
+                "source": "library",
+                "recency_at": saved.added_at,
+            }
+            for saved in picker_logic.group_saved_albums(
+                cached_saved_albums(spotify, window), window_days=window
+            )
+        ]
+
+        rows = picker_logic.merge_rows_by_recency(listened_rows, library_rows)
         return {"albums": rows}
 
     @app.get("/api/albums/{album_id}/tracks")

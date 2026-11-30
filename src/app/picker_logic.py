@@ -26,7 +26,7 @@ def album_identity(listen: dict) -> str:
     return listen.get("track_uri") or ""
 
 
-def _parse_iso(ts: str) -> datetime | None:
+def parse_iso_timestamp(ts: str) -> datetime | None:
     """Parse an ISO-8601 timestamp, tolerating a trailing ``Z`` UTC marker.
 
     ``datetime.fromisoformat`` understands ``+00:00`` but not a trailing ``Z``
@@ -44,6 +44,20 @@ def _parse_iso(ts: str) -> datetime | None:
     return dt
 
 
+def added_at_in_window(
+    added_at: str | None, *, window_days: int, now: datetime | None = None
+) -> bool:
+    """Return True when *added_at* falls inside the last *window_days* days."""
+    if not added_at:
+        return False
+    parsed = parse_iso_timestamp(added_at)
+    if parsed is None:
+        return False
+    if now is None:
+        now = datetime.now(UTC)
+    return parsed >= now - timedelta(days=window_days)
+
+
 @dataclass(frozen=True)
 class AlbumEntry:
     """A recently-listened album candidate for the picker."""
@@ -54,6 +68,18 @@ class AlbumEntry:
     track_count: int  # distinct DB track count in window (≠ Spotify total)
     last_played_at: str  # max played_at in window (original ISO string)
     representative_track_uri: str  # first-seen track URI used to resolve album id
+
+
+@dataclass(frozen=True)
+class SavedAlbumEntry:
+    """A saved-library album whose ``added_at`` falls inside the window."""
+
+    album_id: str
+    name: str
+    artist: str  # ", "-joined artist names (empty if none)
+    cover_url: str | None
+    total_tracks: int | None  # album["total_tracks"]
+    added_at: str  # original ISO string, used as recency key
 
 
 def group_recent_albums(
@@ -80,7 +106,7 @@ def group_recent_albums(
         played_at = listen.get("played_at")
         if not played_at:
             continue
-        parsed = _parse_iso(played_at)
+        parsed = parse_iso_timestamp(played_at)
         if parsed is None or parsed < cutoff:
             continue
         key = album_identity(listen)
@@ -114,6 +140,81 @@ def group_recent_albums(
         )
         for _, key, entry in qualifying[:MAX_ALBUMS]
     ]
+
+
+def group_saved_albums(
+    items: list[dict], *, window_days: int, now: datetime | None = None
+) -> list[SavedAlbumEntry]:
+    """Derive picker album rows from saved-album wrapper items.
+
+    Each item is the ``current_user_saved_albums`` shape: ``{"added_at": ...,
+    "album": {...}}``. Items without an album id or with an ``added_at``
+    outside the window are dropped. Entries are sorted by ``added_at``
+    descending (stable); no cap is applied here — the merge step caps.
+    """
+    if now is None:
+        now = datetime.now(UTC)
+    entries: list[SavedAlbumEntry] = []
+    for item in items:
+        album = item.get("album") or {}
+        album_id = album.get("id")
+        if not album_id:
+            continue
+        added_at = item.get("added_at")
+        if not added_at_in_window(added_at, window_days=window_days, now=now):
+            continue
+        images = album.get("images") or []
+        cover_url = images[0].get("url") if images else None
+        artist = ", ".join(a.get("name", "") for a in (album.get("artists") or []) if a.get("name"))
+        entries.append(
+            SavedAlbumEntry(
+                album_id=album_id,
+                name=album.get("name") or "",
+                artist=artist,
+                cover_url=cover_url,
+                total_tracks=album.get("total_tracks"),
+                added_at=added_at,
+            )
+        )
+    entries.sort(
+        key=lambda entry: parse_iso_timestamp(entry.added_at) or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
+    )
+    return entries
+
+
+def merge_rows_by_recency(
+    listened_rows: list[dict],
+    library_rows: list[dict],
+    *,
+    limit: int = MAX_ALBUMS,
+) -> list[dict]:
+    """Merge listened and library rows, dedupe by album id, and sort by recency.
+
+    Listened rows win on conflict: a library row is dropped when its album id
+    already appears among the listened rows. Each input row must carry an
+    internal ``recency_at`` (``last_played_at`` or ``added_at``); rows are
+    sorted by that timestamp descending (unparseable last, stable), capped at
+    *limit*, and the internal key is stripped from the returned rows.
+    """
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for row in [*listened_rows, *library_rows]:
+        album_id = row.get("album_id")
+        if not album_id or album_id in seen:
+            continue
+        seen.add(album_id)
+        merged.append(dict(row))
+    merged.sort(
+        key=lambda row: (
+            parse_iso_timestamp(row.get("recency_at") or "") or datetime.min.replace(tzinfo=UTC)
+        ),
+        reverse=True,
+    )
+    merged = merged[:limit]
+    for row in merged:
+        row.pop("recency_at", None)
+    return merged
 
 
 def _to_int(value: Any, default: int) -> int:

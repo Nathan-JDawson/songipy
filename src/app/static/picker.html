@@ -133,11 +133,36 @@
   .album-row.selected { border-color: var(--accent); background: #16231a; }
   .album-row img { width: 52px; height: 52px; border-radius: 6px; object-fit: cover; background: #333; }
   .album-row .info { flex: 1; min-width: 0; }
-  .album-row .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .album-row .title {
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: .35rem;
+    min-width: 0;
+  }
+  .album-row .title .name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .album-row .title .tag { flex: 0 0 auto; margin-left: 0; }
   .album-row .artist { color: var(--muted); font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .album-row .meta { text-align: right; font-size: .8rem; color: var(--muted); white-space: nowrap; }
   .album-row .meta .when { display: block; }
   .album-row .tracks-btn { font-size: .8rem; white-space: nowrap; }
+  .tag {
+    display: inline-block;
+    margin-left: .45rem;
+    padding: .05rem .4rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--muted);
+    font-size: .7rem;
+    font-weight: 500;
+    vertical-align: middle;
+  }
   .tracklist {
     background: var(--panel-2);
     border: 1px solid var(--border);
@@ -342,7 +367,16 @@ function renderList() {
     info.className = "info";
     const t = document.createElement("div");
     t.className = "title";
-    t.textContent = album.name;
+    const nameEl = document.createElement("span");
+    nameEl.className = "name";
+    nameEl.textContent = album.name;
+    t.appendChild(nameEl);
+    if (album.source === "library") {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "library";
+      t.appendChild(tag);
+    }
     const ar = document.createElement("div");
     ar.className = "artist";
     ar.textContent = album.artist || "Unknown artist";
@@ -350,7 +384,10 @@ function renderList() {
 
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.innerHTML = `${album.track_count || 0} tracks<span class="when">${fmtDate(album.last_played_at)}</span>`;
+    const when = album.source === "library"
+      ? (album.added_at ? `added ${fmtDate(album.added_at)}` : "")
+      : fmtDate(album.last_played_at);
+    meta.innerHTML = `${album.track_count || 0} tracks<span class="when">${when}</span>`;
 
     const btn = document.createElement("button");
     btn.className = "tracks-btn";

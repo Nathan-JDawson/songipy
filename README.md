@@ -10,7 +10,7 @@ The project uses your **saved library** (for genre playlists), your **listening 
 - **Date-range album playlists** (`sync-albums`) — every album you've recently listened to, grouped into playlists by time window: `Last 7 Days`, `Last 30 Days`, `Days 8-14`, `Last 90 Days`. Albums play back-to-back, most-recent first.
 - **Listening history** — one-time `import` of your Spotify data export, plus a continuous `poll` that records new plays every 15 minutes (local cron on the server).
 - **Real folders** (`organize`) — files all `Songipy/…` playlists into real Spotify folders using the web player's internal API (local-only).
-- **Interactive album picker** (`picker`) — a local web app that lists recently-listened albums; pick whole albums, order or shuffle them, preview tracklists, and generate a fresh Spotify playlist (local-only).
+- **Interactive album picker** (`picker`) — a local web app that lists recently-listened albums and albums you've recently saved to your library; pick whole albums, order or shuffle them, preview tracklists, and generate a fresh Spotify playlist (local-only).
 - **Folder-style naming** — all generated playlists are named `Songipy/Albums/…` and `Songipy/Genres/…` so they group together even before `organize` is run.
 - **Rate-limit safe** — automatic `429` retry with `Retry-After` backoff on every Spotify API call.
 
@@ -127,7 +127,10 @@ uv run python -m app picker                 # serves on http://0.0.0.0:8765
 uv run python -m app picker --port 9000 --host 127.0.0.1
 ```
 
-- The page lists albums you've recently listened to from the local DB (≥ 3 distinct tracks played), with a window selector (last 7 / 30 / 90 days). Covers/artists/track counts are fetched live from Spotify.
+- The page lists albums you've recently listened to from the local DB (≥ 3 distinct tracks played) and albums you've recently saved to your library (by `added_at`), both filtered by the same window selector (last 7 / 30 / 90 days). Library-only albums are tagged **library**; covers/artists/track counts come live from Spotify. An album that is both played and saved appears once, as a listened row.
+- Rows are merged and sorted by a single recency key — last played for listened albums, date added for library albums.
+- Saved-album data is cached in-process for ~2 minutes, so an album you just saved may only appear after the cache expires (the service is long-lived).
+- The list is capped at 50 albums (`MAX_ALBUMS`) shared across both sources; with a large library, newest-first library rows can push older listened rows off the list.
 - Pick whole albums, reorder them (drag-and-drop, or ↑/↓ on touch), shuffle the *album* order, and preview each album's full tracklist. The playlist title is editable and defaults to `Album picks YYYY-MM-DD HH:MM` (UTC).
 - **Generate** always creates a **new** public playlist in your account. The resulting playlist is **not** `Songipy/`-prefixed, so `organize` won't file it and `prune` won't clean it up — that's intentional: picks are user-curated one-offs.
 - **Auth**: optional `PICKER_PASSWORD`. When set, the page shows a one-time login and all `/api/*` routes return `401` without a session cookie. It is an *inconvenience* gate for a trusted LAN (plain HTTP), not real security; leave it unset for local convenience.
