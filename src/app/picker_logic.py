@@ -6,6 +6,7 @@ tested without a live Spotify client or database.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -67,7 +68,6 @@ class AlbumEntry:
     track_uris: frozenset[str]  # distinct track URIs heard within the window
     track_count: int  # distinct DB track count in window (≠ Spotify total)
     last_played_at: str  # max played_at in window (original ISO string)
-    representative_track_uri: str  # first-seen track URI used to resolve album id
 
 
 @dataclass(frozen=True)
@@ -114,7 +114,6 @@ def group_recent_albums(
             continue
         entry = grouped.setdefault(key, {})
         entry.setdefault("name", listen.get("album_name") or "")
-        entry.setdefault("representative_track_uri", listen.get("track_uri") or "")
         track_uri = listen.get("track_uri")
         if track_uri:
             entry.setdefault("track_uris", set()).add(track_uri)
@@ -136,10 +135,49 @@ def group_recent_albums(
             track_uris=frozenset(entry["track_uris"]),
             track_count=len(entry["track_uris"]),
             last_played_at=entry["last_played_at"],
-            representative_track_uri=entry["representative_track_uri"],
         )
         for _, key, entry in qualifying[:MAX_ALBUMS]
     ]
+
+
+def pick_dominant_album(
+    track_uris: Iterable[str], track_to_album: Mapping[str, dict]
+) -> dict | None:
+    """Return the album release owning the most distinct played track URIs.
+
+    Several Spotify releases can share one album *name* (e.g. a 1-track single
+    and a 10-track album). Grouping listens by name merges them, so resolving
+    only the first-seen "representative" track can land on the wrong, shorter
+    release. Instead, count how many DISTINCT input URIs each album owns (a URI
+    belongs to at most one album) and return the winning album dict.
+
+    Ties are broken by higher ``total_tracks``, then by lexicographically
+    smaller ``id`` so the choice is deterministic. Returns ``None`` when no
+    input URI resolves to an album.
+    """
+    counts: dict[str, int] = {}
+    albums: dict[str, dict] = {}
+    for uri in set(track_uris):
+        album = track_to_album.get(uri)
+        if not album:
+            continue
+        album_id = album.get("id")
+        if not album_id:
+            continue
+        albums.setdefault(album_id, album)
+        counts[album_id] = counts.get(album_id, 0) + 1
+
+    if not counts:
+        return None
+    winner_id = min(
+        counts,
+        key=lambda album_id: (
+            -counts[album_id],
+            -_to_int(albums[album_id].get("total_tracks"), 0),
+            album_id,
+        ),
+    )
+    return albums[winner_id]
 
 
 def group_saved_albums(

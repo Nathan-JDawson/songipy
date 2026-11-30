@@ -136,35 +136,12 @@ def _default_spotify_factory() -> Any:
     return auth.get_local_spotify(auth.SCOPES_ALL)
 
 
-def _resolve_album_metadata(spotify: Any, track_uris: list[str]) -> dict[str, dict]:
-    """Map representative track URIs to their album metadata (id/name/artist/cover/count).
-
-    Mirrors the batched ``spotify.tracks()`` pattern in ``library.resolve_album_ids``
-    but retains the album object so the picker can show covers/artists.
-    """
-    result: dict[str, dict] = {}
-    for start in range(0, len(track_uris), library.TRACKS_BATCH):
-        batch = track_uris[start : start + library.TRACKS_BATCH]
-        response = api.call_with_retry(spotify.tracks, batch)
-        for track in response.get("tracks", []):
-            if not track or not track.get("uri"):
-                continue
-            album = track.get("album") or {}
-            if not album.get("id"):
-                continue
-            images = album.get("images") or []
-            cover_url = images[0]["url"] if images else None
-            artist = ", ".join(
-                a.get("name", "") for a in (album.get("artists") or []) if a.get("name")
-            )
-            result[track["uri"]] = {
-                "album_id": album["id"],
-                "name": album.get("name") or "",
-                "artist": artist,
-                "cover_url": cover_url,
-                "total_tracks": album.get("total_tracks"),
-            }
-    return result
+def _album_row_fields(album: dict) -> tuple[str, str | None]:
+    """Return the ``(artist, cover_url)`` row fields from a resolved album dict."""
+    artist = ", ".join(a.get("name", "") for a in (album.get("artists") or []) if a.get("name"))
+    images = album.get("images") or []
+    cover_url = images[0].get("url") if images else None
+    return artist, cover_url
 
 
 def _fetch_recent_saved_albums(
@@ -353,6 +330,7 @@ def create_app(
     password: str | None = None,
     prefix: str | None = None,
     saved_albums_cache_ttl: float = 120.0,
+    album_metadata_cache_ttl: float = 120.0,
 ) -> FastAPI:
     """Build the picker FastAPI app.
 
@@ -372,6 +350,9 @@ def create_app(
 
     *saved_albums_cache_ttl* seconds caches the raw saved-albums pages per window
     so window switching doesn't refetch the library; ``<= 0`` disables caching.
+
+    *album_metadata_cache_ttl* seconds caches resolved track -> album metadata
+    (``/api/albums`` is called on every window switch); ``<= 0`` disables it.
     """
     database = db if db is not None else _open_default_db()
     get_spotify = spotify_factory or _default_spotify_factory
@@ -382,6 +363,8 @@ def create_app(
     track_cache: dict[str, list[dict]] = {}
     # window -> (monotonic fetch time, raw saved-album items)
     saved_albums_cache: dict[int, tuple[float, list[dict]]] = {}
+    # track URI -> (monotonic fetch time, resolved album dict or None)
+    track_album_cache: dict[str, tuple[float, dict | None]] = {}
 
     def cached_saved_albums(spotify: Any, window: int) -> list[dict]:
         if saved_albums_cache_ttl > 0:
@@ -392,6 +375,33 @@ def create_app(
         if saved_albums_cache_ttl > 0:
             saved_albums_cache[window] = (time.monotonic(), fetched)
         return fetched
+
+    def cached_track_albums(spotify: Any, track_uris: list[str]) -> dict[str, dict]:
+        """Resolve track URIs to album dicts, reusing per-URI cache entries."""
+        resolved: dict[str, dict] = {}
+        missing: list[str] = []
+        now = time.monotonic()
+        for uri in dict.fromkeys(track_uris):
+            cached = track_album_cache.get(uri)
+            if (
+                album_metadata_cache_ttl > 0
+                and cached is not None
+                and now - cached[0] < album_metadata_cache_ttl
+            ):
+                if cached[1] is not None:
+                    resolved[uri] = cached[1]
+            else:
+                missing.append(uri)
+        if missing:
+            fetched = library.resolve_track_to_album_map(spotify, missing)
+            if album_metadata_cache_ttl > 0:
+                fetched_at = time.monotonic()
+                for uri in missing:
+                    # Negative results are cached too, so unresolvable tracks
+                    # don't trigger a refetch on every window switch.
+                    track_album_cache[uri] = (fetched_at, fetched.get(uri))
+            resolved.update(fetched)
+        return resolved
 
     app = FastAPI(title="Songipy Album Picker")
     app.add_middleware(_NormalizePathMiddleware, prefix=mount_prefix)
@@ -432,22 +442,25 @@ def create_app(
             min_distinct_tracks=config.MIN_TRACKS_PER_ALBUM,
         )
         spotify = get_spotify()
-        metadata = _resolve_album_metadata(
-            spotify, [e.representative_track_uri for e in entries if e.representative_track_uri]
+        # Resolve the union of every entry's played tracks once, then pick the
+        # release that owns the most of each entry's distinct URIs. Releases
+        # can share an album name, so a single representative track can land on
+        # the wrong (shorter) release.
+        track_to_album = cached_track_albums(
+            spotify, [uri for entry in entries for uri in entry.track_uris]
         )
         listened_rows: list[dict] = []
         seen: set[str] = set()
         for entry in entries:
-            meta = metadata.get(entry.representative_track_uri)
-            album_id = meta["album_id"] if meta else entry.key
+            meta = picker_logic.pick_dominant_album(entry.track_uris, track_to_album)
+            album_id = meta["id"] if meta else entry.key
             if album_id in seen:
                 continue  # dedupe by Spotify album id
             seen.add(album_id)
             if meta:
                 track_count = meta["total_tracks"] or entry.track_count
                 name = meta["name"] or entry.name
-                artist = meta["artist"]
-                cover_url = meta["cover_url"]
+                artist, cover_url = _album_row_fields(meta)
             else:
                 track_count = entry.track_count
                 name = entry.name

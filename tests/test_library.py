@@ -1,13 +1,5 @@
-from app.library import resolve_album_ids
-
-
-class FakeSpotify:
-    def __init__(self) -> None:
-        self.batches: list[list[str]] = []
-
-    def tracks(self, batch: list[str]) -> dict:
-        self.batches.append(list(batch))
-        return {"tracks": [{"uri": uri, "album": {"id": f"album-{uri}"}} for uri in batch]}
+from app.library import resolve_track_to_album_map
+from app.picker_logic import pick_dominant_album
 
 
 class PartialSpotify:
@@ -22,31 +14,136 @@ class PartialSpotify:
         }
 
 
-def test_resolve_album_ids_maps_uris_to_album_ids() -> None:
-    spotify = FakeSpotify()
-    uris = [f"spotify:track:{i}" for i in range(3)]
-
-    result = resolve_album_ids(spotify, uris)
-
-    assert result == {uri: f"album-{uri}" for uri in uris}
-    assert spotify.batches == [uris]
+# --- resolve_track_to_album_map ------------------------------------------
 
 
-def test_resolve_album_ids_splits_into_chunks_of_50() -> None:
-    spotify = FakeSpotify()
+class MetadataSpotify:
+    """Returns a full-ish album object so the trimmed map shape is exercised."""
+
+    def __init__(self) -> None:
+        self.batches: list[list[str]] = []
+
+    def tracks(self, batch: list[str]) -> dict:
+        self.batches.append(list(batch))
+        return {
+            "tracks": [
+                {
+                    "uri": uri,
+                    "album": {
+                        "id": f"album-{uri}",
+                        "name": f"Album {uri}",
+                        "artists": [{"name": "Artist"}],
+                        "images": [{"url": f"http://img/{uri}.png"}],
+                        "total_tracks": 10,
+                        "release_date": "2024-01-01",
+                    },
+                }
+                for uri in batch
+            ]
+        }
+
+
+def test_resolve_track_to_album_map_batches_over_50_distinct_uris() -> None:
+    spotify = MetadataSpotify()
     uris = [f"spotify:track:{i}" for i in range(120)]
 
-    result = resolve_album_ids(spotify, uris)
+    result = resolve_track_to_album_map(spotify, uris)
 
     assert [len(batch) for batch in spotify.batches] == [50, 50, 20]
     assert len(result) == 120
+    assert result["spotify:track:0"] == {
+        "id": "album-spotify:track:0",
+        "name": "Album spotify:track:0",
+        "artists": [{"name": "Artist"}],
+        "images": [{"url": "http://img/spotify:track:0.png"}],
+        "total_tracks": 10,
+    }
 
 
-def test_resolve_album_ids_skips_incomplete_tracks() -> None:
-    assert resolve_album_ids(PartialSpotify(), ["x"]) == {"v": "album-v"}
+def test_resolve_track_to_album_map_dedupes_input_uris() -> None:
+    spotify = MetadataSpotify()
+
+    resolve_track_to_album_map(spotify, ["a", "a", "b"])
+
+    assert spotify.batches == [["a", "b"]]
 
 
-def test_resolve_album_ids_empty_input() -> None:
-    spotify = FakeSpotify()
-    assert resolve_album_ids(spotify, []) == {}
+def test_resolve_track_to_album_map_skips_null_tracks_and_missing_album_ids() -> None:
+    result = resolve_track_to_album_map(PartialSpotify(), ["x"])
+
+    assert result == {
+        "v": {
+            "id": "album-v",
+            "name": "",
+            "artists": [],
+            "images": [],
+            "total_tracks": None,
+        }
+    }
+
+
+def test_resolve_track_to_album_map_empty_input() -> None:
+    spotify = MetadataSpotify()
+    assert resolve_track_to_album_map(spotify, []) == {}
     assert spotify.batches == []
+
+
+# --- pick_dominant_album (shared with sync-albums) -----------------------
+
+
+def _album(album_id: str, *, total_tracks: int = 10, name: str = "Same Name") -> dict:
+    return {
+        "id": album_id,
+        "name": name,
+        "artists": [{"name": "Artist"}],
+        "images": [],
+        "total_tracks": total_tracks,
+    }
+
+
+def test_pick_dominant_album_majority_of_distinct_uris_wins() -> None:
+    # 10 played tracks belong to the album, 1 to a same-named single.
+    album = _album("album-10", total_tracks=10)
+    single = _album("single-1", total_tracks=1)
+    uris = [f"spotify:track:album{i}" for i in range(10)] + ["spotify:track:single0"]
+    track_to_album = {uri: album for uri in uris[:-1]}
+    track_to_album["spotify:track:single0"] = single
+
+    assert pick_dominant_album(uris, track_to_album) == album
+
+
+def test_pick_dominant_album_counts_distinct_uris_only() -> None:
+    # Repeated plays of one URI must not inflate its album's count.
+    album = _album("album-10", total_tracks=10)
+    single = _album("single-1", total_tracks=1)
+    track_to_album = {
+        "a1": album,
+        "a2": album,
+        "s1": single,
+    }
+
+    # Three plays of the single vs two distinct album tracks: the album wins.
+    assert pick_dominant_album(["s1", "s1", "s1", "a1", "a2"], track_to_album) == album
+
+
+def test_pick_dominant_album_tiebreaks_by_total_tracks() -> None:
+    short = _album("a-short", total_tracks=5)
+    long = _album("z-long", total_tracks=12)
+    track_to_album = {"x": short, "y": long}
+
+    assert pick_dominant_album(["x", "y"], track_to_album) == long
+
+
+def test_pick_dominant_album_tiebreaks_by_album_id() -> None:
+    first = _album("a-first", total_tracks=10)
+    second = _album("z-second", total_tracks=10)
+    track_to_album = {"x": first, "y": second}
+
+    assert pick_dominant_album(["y", "x"], track_to_album) == first
+
+
+def test_pick_dominant_album_returns_none_when_nothing_resolves() -> None:
+    assert pick_dominant_album([], {}) is None
+    assert pick_dominant_album(["x"], {}) is None
+    assert pick_dominant_album(["x"], {"y": _album("album")}) is None
+    assert pick_dominant_album(["x"], {"x": {"name": "no id"}}) is None

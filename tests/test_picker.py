@@ -167,10 +167,12 @@ class FakeSpotify:
         album_tracks: dict[str, list[dict]],
         uri_to_album: dict[str, str],
         saved_albums: list[dict] | tuple[dict, ...] = (),
+        album_meta: dict[str, dict] | None = None,
     ) -> None:
         self._album_tracks = album_tracks
         self.uri_to_album = uri_to_album
         self._saved_albums = list(saved_albums)
+        self._album_meta = dict(album_meta or {})
         self.calls = {
             "tracks": [],
             "album_tracks": [],
@@ -187,18 +189,21 @@ class FakeSpotify:
         items = []
         for uri in uris:
             album_id = self.uri_to_album.get(uri, f"album-{uri}")
+            meta = self._album_meta.get(album_id, {})
             # Derive the album name from the id ("album-A" -> "Album A") so it
-            # matches the DB's cached album_name in the fixtures.
-            name = " ".join(part.title() for part in album_id.split("-"))
+            # matches the DB's cached album_name in the fixtures, unless the
+            # test supplies explicit metadata (e.g. several releases sharing a
+            # name but differing in track count).
+            name = meta.get("name") or " ".join(part.title() for part in album_id.split("-"))
             items.append(
                 {
                     "uri": uri,
                     "album": {
                         "id": album_id,
                         "name": name,
-                        "artists": [{"name": "Artist"}],
-                        "images": [{"url": f"http://img/{uri}.png"}],
-                        "total_tracks": 3,
+                        "artists": meta.get("artists") or [{"name": "Artist"}],
+                        "images": meta.get("images") or [{"url": f"http://img/{uri}.png"}],
+                        "total_tracks": meta.get("total_tracks", 3),
                     },
                 }
             )
@@ -244,6 +249,7 @@ def _make_client(
     password: str | None = "",
     prefix: str | None = "",
     saved_albums_cache_ttl: float = 120.0,
+    album_metadata_cache_ttl: float = 120.0,
 ) -> TestClient:
     # An explicit `password=""` disables the picker gate for this app instance
     # regardless of the ambient environment, so API tests are hermetic even when
@@ -255,6 +261,7 @@ def _make_client(
         password=password,
         prefix=prefix,
         saved_albums_cache_ttl=saved_albums_cache_ttl,
+        album_metadata_cache_ttl=album_metadata_cache_ttl,
     )
     return TestClient(app)
 
@@ -377,6 +384,175 @@ def test_generate_batches_tracks_over_100() -> None:
     assert resp.status_code == 200
     assert resp.json()["track_count"] == 150
     assert len(spotify.calls["added"]) == 2
+
+
+# --- multi-release disambiguation ----------------------------------------
+
+
+def test_api_albums_picks_dominant_release_over_representative_track() -> None:
+    # A 1-track single and a 10-track album share the name "Dead Company".
+    # The single was played first, so it is the representative URI; the album
+    # owns 10 of the entry's 11 distinct played tracks and must win.
+    now = datetime.now(UTC)
+    listens = [_listen("Dead Company", "spotify:track:single0", _iso(now - timedelta(days=2)))]
+    listens += [
+        _listen("Dead Company", f"spotify:track:album{i}", _iso(now - timedelta(days=1)))
+        for i in range(10)
+    ]
+    db = _seed_db(listens)
+    album_tracks = [_track(f"spotify:track:album{i}", 1, i + 1) for i in range(10)]
+    spotify = FakeSpotify(
+        {
+            "dead-album": album_tracks,
+            "dead-single": [_track("spotify:track:single0", 1, 1)],
+        },
+        uri_to_album={
+            "spotify:track:single0": "dead-single",
+            **{f"spotify:track:album{i}": "dead-album" for i in range(10)},
+        },
+        album_meta={
+            "dead-album": {"name": "Dead Company", "total_tracks": 10},
+            "dead-single": {"name": "Dead Company", "total_tracks": 1},
+        },
+    )
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=7").json()["albums"]
+    assert len(rows) == 1
+    assert rows[0]["album_id"] == "dead-album"
+    assert rows[0]["name"] == "Dead Company"
+    assert rows[0]["track_count"] == 10
+
+    tracks = client.get("/api/albums/dead-album/tracks").json()["tracks"]
+    assert [track["uri"] for track in tracks] == [track["uri"] for track in album_tracks]
+
+
+class _UnresolvableAlbumSpotify(FakeSpotify):
+    """A client whose track objects never carry a usable album."""
+
+    def tracks(self, uris: list[str]) -> dict:
+        self.calls["tracks"].append(list(uris))
+        return {"tracks": [{"uri": uri, "album": {}} for uri in uris]}
+
+
+def test_api_albums_unresolvable_entry_keeps_name_key_fallback() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, _UnresolvableAlbumSpotify({}, uri_to_album={}))
+
+    rows = client.get("/api/albums?window=7").json()["albums"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["album_id"] == "Album"  # falls back to the grouping key
+    assert row["name"] == "Album"
+    assert row["artist"] == ""
+    assert row["cover_url"] is None
+    assert row["track_count"] == 3  # distinct DB tracks in the window
+    assert row["source"] == "listened"
+
+
+def test_album_metadata_cache_within_ttl() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:r{i}": "album-A" for i in range(3)},
+    )
+    client = _make_client(db, spotify, album_metadata_cache_ttl=120.0)
+
+    client.get("/api/albums?window=7")
+    client.get("/api/albums?window=30")
+    assert len(spotify.calls["tracks"]) == 1
+
+
+def test_album_metadata_cache_disabled_with_zero_ttl() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:r{i}": "album-A" for i in range(3)},
+    )
+    client = _make_client(db, spotify, album_metadata_cache_ttl=0)
+
+    client.get("/api/albums?window=7")
+    client.get("/api/albums?window=7")
+    assert len(spotify.calls["tracks"]) == 2
+
+
+def test_album_metadata_cache_remembers_unresolvable_tracks() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = _UnresolvableAlbumSpotify({}, uri_to_album={})
+    client = _make_client(db, spotify, album_metadata_cache_ttl=120.0)
+
+    client.get("/api/albums?window=7")
+    client.get("/api/albums?window=7")
+    assert len(spotify.calls["tracks"]) == 1
+
+
+def test_album_metadata_cache_ttl_expiry(monkeypatch) -> None:
+    class Clock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr(picker, "time", clock)
+
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:r{i}": "album-A" for i in range(3)},
+    )
+    client = _make_client(db, spotify, album_metadata_cache_ttl=10.0)
+
+    client.get("/api/albums?window=7")
+    client.get("/api/albums?window=7")  # within TTL -> cached
+    assert len(spotify.calls["tracks"]) == 1
+
+    clock.now += 11.0
+    client.get("/api/albums?window=7")  # expired -> refetch
+    assert len(spotify.calls["tracks"]) == 2
+
+
+def test_album_metadata_cache_partial_hit_refetches_only_new_uris() -> None:
+    now = datetime.now(UTC)
+    listens = [
+        _listen("Album A", f"spotify:track:a{i}", _iso(now - timedelta(days=1))) for i in range(3)
+    ]
+    listens += [
+        _listen("Album B", f"spotify:track:b{i}", _iso(now - timedelta(days=40))) for i in range(3)
+    ]
+    db = _seed_db(listens)
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={
+            **{f"spotify:track:a{i}": "album-A" for i in range(3)},
+            **{f"spotify:track:b{i}": "album-B" for i in range(3)},
+        },
+    )
+    client = _make_client(db, spotify, album_metadata_cache_ttl=120.0)
+
+    client.get("/api/albums?window=7")  # resolves album A only
+    client.get("/api/albums?window=90")  # album A cached; only B is new
+    assert len(spotify.calls["tracks"]) == 2
+    assert set(spotify.calls["tracks"][0]) == {f"spotify:track:a{i}" for i in range(3)}
+    assert set(spotify.calls["tracks"][1]) == {f"spotify:track:b{i}" for i in range(3)}
+
+
+def test_api_albums_resolves_union_in_one_batched_call() -> None:
+    db = _seed_db(_two_album_listens())
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={
+            **{f"spotify:track:a{i}": "album-A" for i in range(3)},
+            **{f"spotify:track:b{i}": "album-B" for i in range(3)},
+        },
+    )
+    client = _make_client(db, spotify)
+
+    client.get("/api/albums?window=7")
+    assert len(spotify.calls["tracks"]) == 1
+    assert set(spotify.calls["tracks"][0]) == {
+        f"spotify:track:{letter}{i}" for letter in "ab" for i in range(3)
+    }
 
 
 def test_generate_requires_title() -> None:

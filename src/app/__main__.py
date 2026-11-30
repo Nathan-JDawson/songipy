@@ -6,11 +6,22 @@ import argparse
 import logging
 import sys
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from app import albums, api, auth, classify, config, folder_plan, folders, import_history, library
+from app import (
+    albums,
+    api,
+    auth,
+    classify,
+    config,
+    folder_plan,
+    folders,
+    import_history,
+    library,
+    picker_logic,
+)
 from app import db as db_module
 from app import picker as picker_module
 from app import playlists as playlists_module
@@ -140,19 +151,64 @@ def _print_album_plans(plans: list[albums.WindowPlan]) -> None:
         print(f"[dry-run] {name} ({count} album{plural}): {names}")
 
 
-def _resolve_album_ids(plans: list[albums.WindowPlan], spotify: Any) -> dict[str, str]:
-    """Resolve each album key to its Spotify album id via a representative track."""
-    album_to_track: dict[str, str] = {}
+def _resolve_album_ids(
+    plans: list[albums.WindowPlan],
+    spotify: Any,
+    listens: list[dict] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, str]:
+    """Resolve each album key to the Spotify album id that owns most of its plays.
+
+    Album entries are grouped by album *name*, so several releases (e.g. a
+    single and a full album) can share one key. Resolving the first-seen
+    representative track can then pick the wrong, shorter release. Instead,
+    resolve every distinct played URI for the key and keep the release that
+    owns the most of them (ties: more total tracks, then album id).
+    """
+    album_uris: dict[str, set[str]] = {}
+    # (keys in this plan, window start, window end) — mirrors the grouping
+    # bounds in ``albums.group_albums_by_window`` (inclusive).
+    plan_bounds: list[tuple[set[str], datetime, datetime]] = []
+    if now is None:
+        now = datetime.now(UTC)
     for plan in plans:
+        keys = {album.key for album in plan.albums}
         for album in plan.albums:
-            album_to_track.setdefault(album.key, album.track_uri)
-    uris = [uri for uri in album_to_track.values() if uri]
-    uri_to_album = library.resolve_album_ids(spotify, uris)
-    return {
-        key: uri_to_album[track_uri]
-        for key, track_uri in album_to_track.items()
-        if track_uri in uri_to_album
-    }
+            uris = album_uris.setdefault(album.key, set())
+            if album.track_uri:
+                uris.add(album.track_uri)
+        plan_bounds.append(
+            (
+                keys,
+                now - timedelta(days=plan.spec.start_days_ago),
+                now - timedelta(days=plan.spec.end_days_ago),
+            )
+        )
+
+    # ``AlbumRef`` exposes only the representative URI; the raw listens carry
+    # every track played for the album inside the window, which is what
+    # dominance needs.
+    for listen in listens or []:
+        key = albums.album_identity(listen)
+        uris = album_uris.get(key)
+        track_uri = listen.get("track_uri")
+        if uris is None or not track_uri:
+            continue
+        played_at = picker_logic.parse_iso_timestamp(listen.get("played_at") or "")
+        if played_at is None:
+            continue
+        if any(key in keys and start <= played_at <= end for keys, start, end in plan_bounds):
+            uris.add(track_uri)
+
+    all_uris = sorted({uri for uris in album_uris.values() for uri in uris})
+    track_to_album = library.resolve_track_to_album_map(spotify, all_uris)
+    resolved: dict[str, str] = {}
+    for key, uris in album_uris.items():
+        album = picker_logic.pick_dominant_album(uris, track_to_album)
+        if album is not None:
+            resolved[key] = album["id"]
+    return resolved
 
 
 def _create_album_playlists(
@@ -190,7 +246,10 @@ def _cmd_sync_albums(args: argparse.Namespace) -> int:
     database = _open_db()
     listens = db_module.all_listens_ordered(database)
     windows = [albums.WindowSpec(*window) for window in config.ALBUM_WINDOWS]
-    plans = albums.group_albums_by_window(listens, windows, config.MIN_TRACKS_PER_ALBUM)
+    # Share one clock for grouping and album resolution so a listen exactly on
+    # a window cutoff cannot qualify in one step and not the other.
+    now = datetime.now(UTC)
+    plans = albums.group_albums_by_window(listens, windows, config.MIN_TRACKS_PER_ALBUM, now=now)
 
     if all(not plan.albums for plan in plans):
         print("No albums found in any window.")
@@ -205,7 +264,7 @@ def _cmd_sync_albums(args: argparse.Namespace) -> int:
 
     spotify = _get_spotify(auth.SCOPES_ALL)
     user_id = api.call_with_retry(spotify.me)["id"]
-    album_id_cache = _resolve_album_ids(plans, spotify)
+    album_id_cache = _resolve_album_ids(plans, spotify, listens, now=now)
     _create_album_playlists(spotify, plans, album_id_cache, user_id=user_id)
     return 0
 
