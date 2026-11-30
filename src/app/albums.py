@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -70,9 +71,8 @@ def group_albums_by_window(
     different formats compare correctly. Listens without a parseable
     ``played_at`` are skipped, as are listens with an empty album identity.
     An album qualifies when at least ``min_distinct_tracks`` distinct track
-    URIs were played within the window. Albums are sorted most-recent
-    activity first (descending parsed ``last_played_at``), tie-broken by name
-    ascending.
+    URIs were played within the window. Albums are returned in a random
+    order so each playlist run produces a different sequence.
 
     ``now`` is injectable for tests; it defaults to the current UTC time.
     """
@@ -118,10 +118,6 @@ def group_albums_by_window(
                     last_played_at=entry["last_played_at"],
                 )
             )
-        albums.sort(key=lambda album: album.name)
-        albums.sort(
-            key=lambda album: _parse_iso(album.last_played_at) or datetime.min.replace(tzinfo=UTC),
-            reverse=True,
-        )
+        random.shuffle(albums)
         plans.append(WindowPlan(spec=spec, albums=albums))
     return plans

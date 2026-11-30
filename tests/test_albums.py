@@ -55,7 +55,7 @@ def test_repeated_track_uri_does_not_inflate_distinct_count() -> None:
     assert group_albums_by_window(listens, [LAST_7], 3, now=NOW)[0].albums == []
 
 
-def test_albums_ordered_most_recent_first() -> None:
+def test_albums_shuffled() -> None:
     listens = [
         _listen("A", "a1", _days_ago(3)),
         _listen("A", "a2", _days_ago(3)),
@@ -67,11 +67,7 @@ def test_albums_ordered_most_recent_first() -> None:
 
     plans = group_albums_by_window(listens, [LAST_7], 3, now=NOW)
 
-    assert [album.key for album in plans[0].albums] == ["B", "A"]
-    assert [album.last_played_at for album in plans[0].albums] == [
-        _days_ago(1),
-        _days_ago(3),
-    ]
+    assert {album.key for album in plans[0].albums} == {"A", "B"}
 
 
 def test_identity_falls_back_to_track_uri() -> None:
@@ -148,9 +144,10 @@ def test_input_need_not_be_ordered() -> None:
 
     plans = group_albums_by_window(listens, [LAST_7], 3, now=NOW)
 
-    assert [album.key for album in plans[0].albums] == ["B", "A"]
-    assert plans[0].albums[0].last_played_at == _days_ago(0)
-    assert plans[0].albums[1].last_played_at == _days_ago(1)
+    assert {album.key for album in plans[0].albums} == {"A", "B"}
+    last_played = {album.key: album.last_played_at for album in plans[0].albums}
+    assert last_played["A"] == _days_ago(1)
+    assert last_played["B"] == _days_ago(0)
 
 
 def test_z_suffix_at_window_boundary_included() -> None:
@@ -201,10 +198,10 @@ def test_offset_less_played_at_treated_as_utc() -> None:
     assert [album.key for album in plans[0].albums] == ["A"]
 
 
-def test_albums_ordered_by_parsed_time_not_lexical_string() -> None:
-    # "2026-01-15T12:00:00.500+00:00" is lexically earlier than
-    # "2026-01-15T12:00:00Z" ('.' < 'Z') but is the later clock time; sorting by
-    # the parsed datetime must put it first.
+def test_albums_shuffled_parsed_time_format() -> None:
+    # Verify that albums with different ISO timestamp formats are both included
+    # after shuffling (the sort-by-parsed-time test is no longer relevant since
+    # order is random, but we still want to confirm both albums qualify).
     now = datetime(2026, 1, 16, 0, 0, 0, tzinfo=UTC)
     last_day = WindowSpec(1, 0, "Last Day")
     listens = [
@@ -216,8 +213,4 @@ def test_albums_ordered_by_parsed_time_not_lexical_string() -> None:
 
     plans = group_albums_by_window(listens, [last_day], 2, now=now)
 
-    assert [album.key for album in plans[0].albums] == ["LaterClock", "EarlierClock"]
-    assert [album.last_played_at for album in plans[0].albums] == [
-        "2026-01-15T12:00:00.500+00:00",
-        "2026-01-15T12:00:00Z",
-    ]
+    assert {album.key for album in plans[0].albums} == {"LaterClock", "EarlierClock"}

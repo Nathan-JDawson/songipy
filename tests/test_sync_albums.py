@@ -69,5 +69,6 @@ def test_sync_albums_dry_run_top_limits_albums(monkeypatch, capsys) -> None:
 
     assert exit_code == 0
     out = capsys.readouterr().out
-    assert re.search(_line("Last 7 Days", 1, "A"), out)
+    # With shuffled order, --top 1 could pick either A or B
+    assert re.search(r"\[dry-run\] Songipy/Albums/Last 7 Days .* \(1 album\): [AB]", out)
     assert not re.search(r"\(2 albums\)", out)

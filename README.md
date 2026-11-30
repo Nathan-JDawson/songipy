@@ -7,7 +7,7 @@ The project uses your **saved library** (for genre playlists), your **listening 
 ## Features
 
 - **Genre playlists** (`sync-genres`) — your saved tracks grouped by their artists' genres, one timestamped playlist per genre (only genres with ≥ 50 songs).
-- **Date-range album playlists** (`sync-albums`) — every album you've recently listened to, grouped into playlists by time window: `Last 7 Days`, `Last 30 Days`, `Days 8-14`, `Last 90 Days`. Albums play back-to-back, most-recent first.
+- **Date-range album playlists** (`sync-albums`) — every album you've recently listened to, grouped into playlists by time window: `Last 7 Days`, `Last 30 Days`, `Days 8-14`, `Last 90 Days`. Albums play back-to-back in a random order (shuffled fresh on every run).
 - **Listening history** — one-time `import` of your Spotify data export, plus a continuous `poll` that records new plays every 15 minutes (local cron on the server).
 - **Real folders** (`organize`) — files all `Songipy/…` playlists into real Spotify folders using the web player's internal API (local-only).
 - **Interactive album picker** (`picker`) — a local web app that lists recently-listened albums and albums you've recently saved to your library; pick whole albums, order or shuffle them, preview tracklists, and generate a fresh Spotify playlist (local-only).
@@ -80,7 +80,7 @@ uv run python -m app <command> [--dry-run] [--top N]
 Global flags:
 
 - `--dry-run` — compute and print what would happen without writing to Spotify (for `organize`, no browser is launched; playlists are still read via the Web API).
-- `--top N` — limit saved tracks (`sync-genres`) or albums per window (`sync-albums`).
+- `--top N` — limit saved tracks (`sync-genres`) or albums per window (`sync-albums`; with the shuffled album order, `--top` picks a random subset).
 
 `sync-genres` also accepts:
 
@@ -103,7 +103,7 @@ uv run python -m app prune --yes                     # delete them permanently
 ## How playlists are generated
 
 - **Genres**: tracks are tagged with every genre of their artists (`artists` endpoint, batched 50/call). A playlist is created per genre, but only if it would hold ≥ `MIN_PLAYLIST_TRACKS` (50) tracks. By default (`--tracks listened`) the saved tracks are first filtered to those with listening history, then deduped per album so a single album can't dominate a genre playlist: albums contributing more than `GENRE_MAX_TRACKS_PER_ALBUM` (5) listened tracks keep only their top-5 most-listened tracks, ranked by play count, then ms played, then track number. Tracks with no listening history are dropped entirely (an album you've saved but never played contributes nothing); a single listened track from an otherwise-unplayed album still makes it in. The per-album cap applies to the listened subset, so an album whose tracks were all filtered out contributes nothing. Local-file tracks and tracks without album metadata are never deduped by the per-album cap, though they are still subject to the listening-history filter. Dedupe runs *before* the 50-track floor, so the floor reflects the final playlist size. `--tracks all` disables dedupe (no DB read); `--tracks popular` ranks each album's listened tracks by track popularity (missing popularity = least popular) with no extra API calls.
-- **Albums**: listens in the DB are grouped into time windows defined by `ALBUM_WINDOWS` in `src/app/config.py` (last 7/30/90 days and the 8–14-day-ago week). An album counts as "listened to" if ≥ `MIN_TRACKS_PER_ALBUM` (3) distinct tracks were played in the window. Each window becomes one playlist with the albums' full track lists back-to-back, ordered by most-recent activity. When several Spotify releases share an album name, the release owning the most **distinct** played tracks is used (so a single can't stand in for the full album).
+- **Albums**: listens in the DB are grouped into time windows defined by `ALBUM_WINDOWS` in `src/app/config.py` (last 7/30/90 days and the 8–14-day-ago week). An album counts as "listened to" if ≥ `MIN_TRACKS_PER_ALBUM` (3) distinct tracks were played in the window. Each window becomes one playlist with the albums' full track lists back-to-back, in a random order (shuffled per run so repeat runs produce different sequences). When several Spotify releases share an album name, the release owning the most **distinct** played tracks is used (so a single can't stand in for the full album).
 - **Names**: `Songipy/Albums/<window> — <UTC timestamp>` and `Songipy/Genres/<genre> — <UTC timestamp>` (`PLAYLIST_ROOT` is configurable; set it to `""` to disable the prefix). A fresh timestamped playlist is created on every run — nothing is overwritten.
 
 ## Real folders (`organize`, local-only)
