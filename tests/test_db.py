@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from app.db import (
@@ -127,3 +129,63 @@ def test_listen_stats_by_uri_handles_null_ms_played(db: Database) -> None:
 
 def test_listen_stats_by_uri_empty(db: Database) -> None:
     assert listen_stats_by_uri(db) == {}
+
+
+# --- stale-connection reconnect -----------------------------------------
+
+
+def _file_db(tmp_path) -> Database:
+    """File-backed SQLite so data survives a reconnect (unlike :memory:)."""
+    database = Database(f"sqlite:///{tmp_path / 'stale.db'}")
+    create_schema(database)
+    return database
+
+
+def _close_underneath(database: Database) -> None:
+    """Simulate the server closing our idle connection (cache not cleared)."""
+    conn = database._conn
+    assert conn is not None
+    conn.close()
+
+
+def test_stale_connection_read_reconnects_and_keeps_data(tmp_path) -> None:
+    database = _file_db(tmp_path)
+    upsert_listens(database, [_row("2026-09-14T12:00:00.000Z", "spotify:track:1")])
+    _close_underneath(database)
+
+    rows = all_listens_ordered(database)
+
+    assert [row["track_uri"] for row in rows] == ["spotify:track:1"]
+
+
+def test_stale_connection_upsert_and_commit_reconnect(tmp_path) -> None:
+    database = _file_db(tmp_path)
+    upsert_listens(database, [_row("2026-09-14T12:00:00.000Z", "spotify:track:1")])
+    _close_underneath(database)
+
+    inserted = upsert_listens(database, [_row("2026-09-14T12:01:00.000Z", "spotify:track:2")])
+
+    assert inserted == 1
+    assert [row["track_uri"] for row in all_listens_ordered(database)] == [
+        "spotify:track:1",
+        "spotify:track:2",
+    ]
+
+
+def test_stale_connection_create_schema_and_commit_reconnect(tmp_path) -> None:
+    database = _file_db(tmp_path)
+    _close_underneath(database)
+
+    create_schema(database)  # must not raise
+    database.commit()  # must not raise
+
+    assert all_listens_ordered(database) == []
+
+
+def test_sql_errors_are_not_masked_by_reconnect(tmp_path) -> None:
+    database = Database(f"sqlite:///{tmp_path / 'empty.db'}")  # no create_schema
+
+    # "no such table" is an OperationalError in SQLite, but it is not a stale
+    # connection: the reconnect-and-retry path must not turn it into success.
+    with pytest.raises(sqlite3.OperationalError):
+        all_listens_ordered(database)

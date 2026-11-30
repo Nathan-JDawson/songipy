@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
 
@@ -64,6 +64,42 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return {key: row[key] for key in row.keys()}
 
 
+def _is_dead_connection(db: Database, exc: Exception) -> bool:
+    """True when *exc* indicates the underlying connection is stale or broken.
+
+    Long-lived handles (the picker web app) can outlive serverless Postgres
+    connections (Neon closes idle ones) or a locally closed SQLite handle.
+    Classified narrowly by driver exception type so constraint/syntax/binding
+    errors are never retried.
+    """
+    if db.backend == "postgresql":
+        import psycopg
+
+        return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+    # SQLite signals a closed handle as ProgrammingError("Cannot operate on a
+    # closed database"); other OperationalErrors (e.g. "no such table") are
+    # real errors that a reconnect would not fix.
+    return isinstance(exc, sqlite3.ProgrammingError) and "closed database" in str(exc)
+
+
+def _with_reconnect[T](db: Database, op: Callable[[Any], T]) -> T:
+    """Run ``op(conn)`` against the cached connection, retrying once on a fresh one.
+
+    Only staleness errors trigger the retry, and only once; every other
+    exception (and a second failure) propagates unchanged. Retried ``op``
+    calls must be idempotent — schema creation and the ON CONFLICT DO NOTHING
+    upserts are.
+    """
+    try:
+        return op(db.connect())
+    except Exception as exc:
+        if not _is_dead_connection(db, exc):
+            raise
+        logger.warning("database connection unusable (%s); reconnecting and retrying once", exc)
+        db.close()
+        return op(db.connect())
+
+
 class Database:
     """A backend-agnostic database handle.
 
@@ -97,7 +133,7 @@ class Database:
         return conn
 
     def commit(self) -> None:
-        self.connect().commit()
+        _with_reconnect(self, lambda conn: conn.commit())
 
     def close(self) -> None:
         if self._conn is not None:
@@ -122,17 +158,21 @@ def _cursor(conn: Any) -> Iterator[Any]:
 
 
 def _query(db: Database, sql: str, params: list[Any]) -> list[dict[str, Any]]:
-    conn = db.connect()
-    with _cursor(conn) as cur:
-        cur.execute(sql, params)
-        return [_row_to_dict(row) for row in cur.fetchall()]
+    def run(conn: Any) -> list[dict[str, Any]]:
+        with _cursor(conn) as cur:
+            cur.execute(sql, params)
+            return [_row_to_dict(row) for row in cur.fetchall()]
+
+    return _with_reconnect(db, run)
 
 
 def create_schema(db: Database) -> None:
-    conn = db.connect()
-    with _cursor(conn) as cur:
-        cur.execute(SCHEMA)
-    conn.commit()
+    def run(conn: Any) -> None:
+        with _cursor(conn) as cur:
+            cur.execute(SCHEMA)
+        conn.commit()
+
+    _with_reconnect(db, run)
 
 
 def upsert_listens(db: Database, rows: list[dict[str, Any]]) -> int:
@@ -147,24 +187,26 @@ def upsert_listens(db: Database, rows: list[dict[str, Any]]) -> int:
     if not values:
         return 0
 
-    conn = db.connect()
-    if db.backend == "postgresql":
-        return _upsert_postgres_bulk(conn, values)
+    def run(conn: Any) -> int:
+        if db.backend == "postgresql":
+            return _upsert_postgres_bulk(conn, values)
 
-    columns = ", ".join(COLUMNS)
-    placeholders = ", ".join([db.placeholder] * len(COLUMNS))
-    sql = (
-        f"INSERT INTO listens ({columns}) VALUES ({placeholders}) "
-        "ON CONFLICT (played_at, track_uri) DO NOTHING"
-    )
-    with _cursor(conn) as cur:
-        inserted = 0
-        for row in values:
-            cur.execute(sql, row)
-            if cur.rowcount > 0:
-                inserted += 1
-    conn.commit()
-    return inserted
+        columns = ", ".join(COLUMNS)
+        placeholders = ", ".join([db.placeholder] * len(COLUMNS))
+        sql = (
+            f"INSERT INTO listens ({columns}) VALUES ({placeholders}) "
+            "ON CONFLICT (played_at, track_uri) DO NOTHING"
+        )
+        with _cursor(conn) as cur:
+            inserted = 0
+            for row in values:
+                cur.execute(sql, row)
+                if cur.rowcount > 0:
+                    inserted += 1
+        conn.commit()
+        return inserted
+
+    return _with_reconnect(db, run)
 
 
 def _upsert_postgres_bulk(conn: Any, values: list[list[Any]]) -> int:
