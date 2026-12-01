@@ -1,0 +1,26 @@
+{
+  "preset": "opencode-go-best-price",
+  "agents": {
+    // Project subagents. Prompts live in .opencode/oh-my-opencode-slim/<name>.md.
+    "build-worker": {
+      "description": "Implements tasks from an approved plan. Use for coding, edits, and verification work.",
+      "inheritModelFrom": "orchestrator"
+    },
+    "code-reviewer": {
+      "description": "Reviews code for style and convention compliance and runs the test and lint suite. Use for code review and test/lint verification before finishing a task.",
+      "inheritModelFrom": "orchestrator",
+      "permission": {
+        "edit": "deny",
+        "bash": "allow"
+      }
+    },
+    "project-planner": {
+      "description": "Researches, scopes, and writes implementation plans. Use for planning and architecture decisions; makes no file edits.",
+      "model": "opencode-go/deepseek-v4-pro",
+      "variant": "max",
+      "permission": {
+        "edit": "deny"
+      }
+    }
+  }
+}
