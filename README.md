@@ -220,14 +220,18 @@ src/app/
   library.py       # saved tracks / album track pagination
   classify.py      # artist genres -> per-genre track lists
   albums.py        # recent-albums grouping by date windows
+  config.py        # environment settings, playlist windows/names, selection modes
   picker.py        # FastAPI app for the interactive album picker (local-only)
   picker_logic.py  # picker pure logic (album grouping, track flattening)
+  playlists.py     # playlist creation + batched track insertion
   folder_plan.py   # playlist-name -> folder mapping (pure)
   rootlist.py      # internal rootlist response parser (pure)
   folders.py       # Playwright driver for the internal rootlist API
+  static/picker.html  # picker page markup + client-side JS
   api.py           # rate-limit (429) retry helper
 tests/             # pytest suite (SQLite only)
 .github/workflows/poll.yml
+.github/workflows/ci.yml
 ```
 
 ## Keeping this README current

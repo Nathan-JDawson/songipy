@@ -161,7 +161,12 @@ def _query(db: Database, sql: str, params: list[Any]) -> list[dict[str, Any]]:
     def run(conn: Any) -> list[dict[str, Any]]:
         with _cursor(conn) as cur:
             cur.execute(sql, params)
-            return [_row_to_dict(row) for row in cur.fetchall()]
+            rows = [_row_to_dict(row) for row in cur.fetchall()]
+        # psycopg opens a transaction on the first statement; leaving it open
+        # holds a snapshot and shows up as "idle in transaction" on Postgres.
+        # Rolling back after a read ends it (SQLite tolerates the no-op).
+        conn.rollback()
+        return rows
 
     return _with_reconnect(db, run)
 

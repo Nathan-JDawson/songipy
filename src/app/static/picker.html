@@ -131,6 +131,8 @@
   }
   .album-row:hover { border-color: var(--muted); }
   .album-row.selected { border-color: var(--accent); background: #16231a; }
+  .album-row.unresolvable { opacity: .5; cursor: not-allowed; }
+  .album-row.unresolvable:hover { border-color: var(--border); }
   .album-row img { width: 52px; height: 52px; border-radius: 6px; object-fit: cover; background: #333; }
   .album-row .info { flex: 1; min-width: 0; }
   .album-row .title {
@@ -272,6 +274,15 @@ function loginAgainLink() {
   return `<a href="${BASE}">log in again</a>`;
 }
 
+// Escape untrusted text before it is interpolated into innerHTML. Used for the
+// raw-date fallback and remote error/link strings; album/artist names go
+// through textContent and need no escaping.
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
 function utcTitle() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
@@ -328,9 +339,11 @@ async function loadAlbums() {
     return;
   }
   state.albums = data.albums || [];
-  // drop selections that are no longer in the list
-  const ids = new Set(state.albums.map((a) => a.album_id));
-  state.selected = state.selected.filter((id) => ids.has(id));
+  // drop selections that are no longer in the list (or no longer resolvable)
+  const selectable = new Set(
+    state.albums.filter((a) => a.resolvable !== false).map((a) => a.album_id)
+  );
+  state.selected = state.selected.filter((id) => selectable.has(id));
   renderList();
   renderStrip();
   updateSummary();
@@ -338,6 +351,8 @@ async function loadAlbums() {
 }
 
 function toggleSelect(albumId) {
+  const album = albumById(albumId);
+  if (!album || album.resolvable === false) return; // unresolvable rows are not selectable
   const idx = state.selected.indexOf(albumId);
   if (idx >= 0) {
     state.selected.splice(idx, 1);
@@ -354,10 +369,17 @@ function renderList() {
   el.loading.textContent = "";
   el.list.querySelectorAll(".album-row, .tracklist").forEach((node) => node.remove());
   for (const album of state.albums) {
+    const resolvable = album.resolvable !== false;
     const row = document.createElement("div");
-    row.className = "album-row" + (state.selected.includes(album.album_id) ? " selected" : "");
+    row.className = "album-row"
+      + (resolvable ? "" : " unresolvable")
+      + (state.selected.includes(album.album_id) ? " selected" : "");
     row.dataset.id = album.album_id;
-    row.addEventListener("click", () => toggleSelect(album.album_id));
+    if (resolvable) {
+      row.addEventListener("click", () => toggleSelect(album.album_id));
+    } else {
+      row.title = "not resolvable — unavailable on Spotify";
+    }
 
     const img = document.createElement("img");
     img.src = album.cover_url || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='52' height='52'%3E%3Crect width='52' height='52' fill='%23333'/%3E%3C/svg%3E";
@@ -377,6 +399,13 @@ function renderList() {
       tag.textContent = "library";
       t.appendChild(tag);
     }
+    if (!resolvable) {
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "not resolvable";
+      tag.title = "not resolvable — unavailable on Spotify";
+      t.appendChild(tag);
+    }
     const ar = document.createElement("div");
     ar.className = "artist";
     ar.textContent = album.artist || "Unknown artist";
@@ -387,7 +416,7 @@ function renderList() {
     const when = album.source === "library"
       ? (album.added_at ? `added ${fmtDate(album.added_at)}` : "")
       : fmtDate(album.last_played_at);
-    meta.innerHTML = `${album.track_count || 0} tracks<span class="when">${when}</span>`;
+    meta.innerHTML = `${album.track_count || 0} tracks<span class="when">${escapeHtml(when)}</span>`;
 
     const btn = document.createElement("button");
     btn.className = "tracks-btn";
@@ -592,28 +621,22 @@ el.generate.addEventListener("click", async () => {
     }
     if (!res.ok) {
       const detail = await res.text();
-      showBanner("err", `Generation failed (HTTP ${res.status}): ${detail}`);
+      showBanner("err", `Generation failed (HTTP ${res.status}): ${escapeHtml(detail)}`);
       return;
     }
     const data = await res.json();
     showBanner(
       "ok",
       `Created <strong>${escapeHtml(title)}</strong> with ${data.track_count} track${data.track_count === 1 ? "" : "s"} — ` +
-      `<a href="${data.url}" target="_blank" rel="noopener">open in Spotify</a>.`
+      `<a href="${escapeHtml(data.url)}" target="_blank" rel="noopener">open in Spotify</a>.`
     );
   } catch (err) {
-    showBanner("err", `Generation failed: ${err}`);
+    showBanner("err", `Generation failed: ${escapeHtml(err)}`);
   } finally {
     el.generate.disabled = state.selected.length === 0;
     el.generate.textContent = "Generate playlist";
   }
 });
-
-function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[c]));
-}
 
 loadAlbums();
 </script>

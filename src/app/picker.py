@@ -20,11 +20,12 @@ import logging
 import secrets
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import spotipy
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
@@ -43,6 +44,11 @@ _HTML_DIR = Path(__file__).resolve().parent / "static"
 # "newly added in window" listing needs, and keeps a misbehaving API (one that
 # ignores ``offset`` and always sets ``next``) from looping forever.
 _MAX_SAVED_ALBUM_PAGES = 40
+
+# Widest picker window (90 days) plus one day of slack: reads older than this
+# can never contribute to any window, so they are filtered out in SQL instead of
+# being loaded (200k rows ≈ 60 MB per request) and re-filtered in Python.
+_MAX_LISTEN_AGE_DAYS = 91
 
 LOGIN_FORM = """<!doctype html>
 <html lang="en">
@@ -331,6 +337,7 @@ def create_app(
     prefix: str | None = None,
     saved_albums_cache_ttl: float = 120.0,
     album_metadata_cache_ttl: float = 120.0,
+    track_cache_ttl: float = 120.0,
 ) -> FastAPI:
     """Build the picker FastAPI app.
 
@@ -353,14 +360,32 @@ def create_app(
 
     *album_metadata_cache_ttl* seconds caches resolved track -> album metadata
     (``/api/albums`` is called on every window switch); ``<= 0`` disables it.
+
+    *track_cache_ttl* seconds caches fetched album tracklists, shared by the
+    preview (``/api/albums/{id}/tracks``) and Generate routes so a previewed
+    album is never fetched twice; ``<= 0`` disables caching.
     """
     database = db if db is not None else _open_default_db()
-    get_spotify = spotify_factory or _default_spotify_factory
+    spotify_factory = spotify_factory or _default_spotify_factory
+    spotify_client: Any | None = None
+
+    def get_spotify() -> Any:
+        """Return the app's single Spotify client, building it on first use.
+
+        Creating a client from a refresh token performs an OAuth token exchange
+        (network POST + token-cache write), so one client is reused for the
+        app's lifetime. Spotipy refreshes the token itself when it expires.
+        """
+        nonlocal spotify_client
+        if spotify_client is None:
+            spotify_client = spotify_factory()
+        return spotify_client
+
     settings = config.get_settings()
     gate_password = password if password is not None else settings.picker_password
     mount_prefix = _normalize_prefix(prefix if prefix is not None else settings.picker_url_prefix)
-    # In-process cache so repeated track-list expands don't refetch Spotify.
-    track_cache: dict[str, list[dict]] = {}
+    # album id -> (monotonic fetch time, track objects)
+    track_cache: dict[str, tuple[float, list[dict]]] = {}
     # window -> (monotonic fetch time, raw saved-album items)
     saved_albums_cache: dict[int, tuple[float, list[dict]]] = {}
     # track URI -> (monotonic fetch time, resolved album dict or None)
@@ -403,6 +428,17 @@ def create_app(
             resolved.update(fetched)
         return resolved
 
+    def _album_tracks_cached(spotify: Any, album_id: str) -> list[dict]:
+        """Return an album's tracklist, reusing a recent fetch when cached."""
+        if track_cache_ttl > 0:
+            cached = track_cache.get(album_id)
+            if cached is not None and time.monotonic() - cached[0] < track_cache_ttl:
+                return cached[1]
+        tracks = _fetch_album_track_objects(spotify, album_id)
+        if track_cache_ttl > 0:
+            track_cache[album_id] = (time.monotonic(), tracks)
+        return tracks
+
     app = FastAPI(title="Songipy Album Picker")
     app.add_middleware(_NormalizePathMiddleware, prefix=mount_prefix)
 
@@ -435,7 +471,10 @@ def create_app(
     def api_albums(window: int = 30, request: Request = None) -> dict:
         _require_auth(request, gate_password)
         window = window if window in (7, 30, 90) else 30
-        listens = db_module.all_listens_ordered(database)
+        cutoff = picker_logic.format_iso_millis(
+            datetime.now(UTC) - timedelta(days=_MAX_LISTEN_AGE_DAYS)
+        )
+        listens = db_module.listens_since(database, cutoff)
         entries = picker_logic.group_recent_albums(
             listens,
             window_days=window,
@@ -476,6 +515,7 @@ def create_app(
                     "last_played_at": entry.last_played_at,
                     "added_at": None,
                     "source": "listened",
+                    "resolvable": meta is not None,
                     "recency_at": entry.last_played_at,
                 }
             )
@@ -490,6 +530,7 @@ def create_app(
                 "last_played_at": None,
                 "added_at": saved.added_at,
                 "source": "library",
+                "resolvable": True,
                 "recency_at": saved.added_at,
             }
             for saved in picker_logic.group_saved_albums(
@@ -503,10 +544,12 @@ def create_app(
     @app.get("/api/albums/{album_id}/tracks")
     def api_album_tracks(album_id: str, request: Request = None) -> dict:
         _require_auth(request, gate_password)
-        if album_id in track_cache:
-            return {"tracks": track_cache[album_id]}
-        tracks = _fetch_album_track_objects(get_spotify(), album_id)
-        track_cache[album_id] = tracks
+        try:
+            tracks = _album_tracks_cached(get_spotify(), album_id)
+        except spotipy.SpotifyException:
+            # An unresolvable id (e.g. a name-key fallback row) would otherwise
+            # surface as an unhandled 500; tell the page the preview is gone.
+            raise HTTPException(status_code=404, detail="album tracks unavailable") from None
         return {"tracks": tracks}
 
     @app.post("/api/generate")
@@ -518,17 +561,19 @@ def create_app(
         if not body.album_ids:
             raise HTTPException(status_code=400, detail="no albums selected")
         spotify = get_spotify()
+        # Resolve every tracklist BEFORE creating anything: an unusable album id
+        # would otherwise leave a stranded empty playlist behind.
+        track_lists: list[list[dict]] = [
+            _album_tracks_cached(spotify, album_id) for album_id in body.album_ids
+        ]
+        track_uris = picker_logic.flatten_album_tracks(track_lists)
+        if not track_uris:
+            raise HTTPException(status_code=400, detail="no tracks resolved")
         user_id = api.call_with_retry(spotify.me)["id"]
         # NOTE: picks are intentionally NOT prefixed with `Songipy/`, so
         # `organize` won't file them and `prune` won't clean them up. They are
         # user-curated one-offs, not generated artifacts.
         playlist_id = playlists.create_playlist(spotify, title, user_id=user_id)
-        # Fetch each album's live tracklist (disc-aware) and flatten in the
-        # requested album order; whole albums, album order within each.
-        track_lists: list[list[dict]] = []
-        for album_id in body.album_ids:
-            track_lists.append(_fetch_album_track_objects(spotify, album_id))
-        track_uris = picker_logic.flatten_album_tracks(track_lists)
         playlists.add_tracks(spotify, playlist_id, track_uris)
         return {
             "playlist_id": playlist_id,

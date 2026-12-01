@@ -215,9 +215,14 @@ def _create_album_playlists(
     spotify: Any,
     plans: list[albums.WindowPlan],
     album_id_cache: dict[str, str],
+    tracks_cache: dict[str, list[str]],
     user_id: str | None = None,
 ) -> None:
-    """Create one playlist per window from the resolved album track lists."""
+    """Create one playlist per window from the resolved album track lists.
+
+    *tracks_cache* is shared across windows so an album that appears in several
+    overlapping windows has its tracklist fetched only once.
+    """
     album_to_name = {album.key: album.name for plan in plans for album in plan.albums}
     for plan in plans:
         track_uris: list[str] = []
@@ -230,7 +235,9 @@ def _create_album_playlists(
                     album_to_name.get(album.key, album.key),
                 )
                 continue
-            track_uris.extend(library.get_album_tracks(spotify, album_id))
+            if album_id not in tracks_cache:
+                tracks_cache[album_id] = library.get_album_tracks(spotify, album_id)
+            track_uris.extend(tracks_cache[album_id])
         if not track_uris:
             logger.warning("Skipping window with no resolvable tracks: %r", plan.spec.label)
             continue
@@ -244,11 +251,15 @@ def _create_album_playlists(
 
 def _cmd_sync_albums(args: argparse.Namespace) -> int:
     database = _open_db()
-    listens = db_module.all_listens_ordered(database)
-    windows = [albums.WindowSpec(*window) for window in config.ALBUM_WINDOWS]
-    # Share one clock for grouping and album resolution so a listen exactly on
-    # a window cutoff cannot qualify in one step and not the other.
+    # Share one clock for grouping, album resolution and the read cutoff so a
+    # listen exactly on a window cutoff cannot qualify in one step and not the
+    # other. Reads are sliced to the widest window + one day of slack; older
+    # listens can never contribute to any window.
     now = datetime.now(UTC)
+    max_window_days = max(start_days_ago for start_days_ago, _, _ in config.ALBUM_WINDOWS)
+    cutoff = picker_logic.format_iso_millis(now - timedelta(days=max_window_days + 1))
+    listens = db_module.listens_since(database, cutoff)
+    windows = [albums.WindowSpec(*window) for window in config.ALBUM_WINDOWS]
     plans = albums.group_albums_by_window(listens, windows, config.MIN_TRACKS_PER_ALBUM, now=now)
 
     if all(not plan.albums for plan in plans):
@@ -265,7 +276,8 @@ def _cmd_sync_albums(args: argparse.Namespace) -> int:
     spotify = _get_spotify(auth.SCOPES_ALL)
     user_id = api.call_with_retry(spotify.me)["id"]
     album_id_cache = _resolve_album_ids(plans, spotify, listens, now=now)
-    _create_album_playlists(spotify, plans, album_id_cache, user_id=user_id)
+    tracks_cache: dict[str, list[str]] = {}
+    _create_album_playlists(spotify, plans, album_id_cache, tracks_cache, user_id=user_id)
     return 0
 
 

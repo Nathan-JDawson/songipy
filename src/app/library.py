@@ -13,16 +13,24 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 50
 TRACKS_BATCH = 50
 
+# Hard bound on pagination for every walk in this module: 40 pages × 50 items
+# is far more than any real library/album needs, and keeps a misbehaving API
+# (one that ignores ``offset`` and always sets ``next``) from looping forever.
+_MAX_PAGES = 40
+
 
 def iter_saved_tracks(spotify: Any, *, limit: int | None = None) -> Iterator[dict]:
     """Yield every saved track object (not the wrapper) for the current user.
 
     When *limit* is given, stop after yielding that many tracks (the underlying
-    API pagination is also stopped early).
+    API pagination is also stopped early). Paging is bounded by ``_MAX_PAGES``
+    so an API that ignores ``offset`` and always sets ``next`` terminates.
     """
     yielded = 0
     offset = 0
-    while True:
+    pages = 0
+    while pages < _MAX_PAGES:
+        pages += 1
         page = api.call_with_retry(
             spotify.current_user_saved_tracks, limit=PAGE_SIZE, offset=offset
         )
@@ -42,10 +50,16 @@ def iter_saved_tracks(spotify: Any, *, limit: int | None = None) -> Iterator[dic
 
 
 def get_album_tracks(spotify: Any, album_id: str) -> list[str]:
-    """Return all track URIs of an album, in the order Spotify returns them."""
+    """Return all track URIs of an album, in the order Spotify returns them.
+
+    Paging is bounded by ``_MAX_PAGES`` so an API that ignores ``offset`` and
+    always sets ``next`` terminates.
+    """
     uris: list[str] = []
     offset = 0
-    while True:
+    pages = 0
+    while pages < _MAX_PAGES:
+        pages += 1
         page = api.call_with_retry(spotify.album_tracks, album_id, limit=PAGE_SIZE, offset=offset)
         items = page.get("items", [])
         if not items:

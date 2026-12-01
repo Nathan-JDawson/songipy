@@ -2,15 +2,22 @@ import re
 from datetime import UTC, datetime, timedelta
 
 import app.__main__ as main_module
+from app import albums, config, picker_logic
 
 
 def _no_spotify(*args, **kwargs):
     raise AssertionError("dry-run must not create a Spotify client")
 
 
-def _inject(monkeypatch, listens: list[dict]) -> None:
+def _inject(monkeypatch, listens: list[dict], cutoffs: list[str] | None = None) -> None:
     monkeypatch.setattr(main_module, "_open_db", lambda **kwargs: object())
-    monkeypatch.setattr(main_module.db_module, "all_listens_ordered", lambda db: listens)
+
+    def listens_since(db, cutoff):
+        if cutoffs is not None:
+            cutoffs.append(cutoff)
+        return listens
+
+    monkeypatch.setattr(main_module.db_module, "listens_since", listens_since)
     monkeypatch.setattr(main_module, "_get_spotify", _no_spotify)
 
 
@@ -72,3 +79,59 @@ def test_sync_albums_dry_run_top_limits_albums(monkeypatch, capsys) -> None:
     # With shuffled order, --top 1 could pick either A or B
     assert re.search(r"\[dry-run\] Songipy/Albums/Last 7 Days .* \(1 album\): [AB]", out)
     assert not re.search(r"\(2 albums\)", out)
+
+
+def test_sync_albums_reads_only_max_window(monkeypatch) -> None:
+    cutoffs: list[str] = []
+    _inject(monkeypatch, [], cutoffs)
+
+    before = datetime.now(UTC)
+    assert main_module.main(["sync-albums", "--dry-run"]) == 0
+    after = datetime.now(UTC)
+
+    assert len(cutoffs) == 1
+    cutoff = picker_logic.parse_iso_timestamp(cutoffs[0])
+    assert cutoff is not None
+    # Ninety days (the widest ALBUM_WINDOWS entry) plus one day of slack.
+    elapsed = after - cutoff
+    slack = (after - before) + timedelta(milliseconds=1)
+    assert timedelta(days=91) - timedelta(milliseconds=1) <= elapsed <= timedelta(days=91) + slack
+    assert cutoffs[0].endswith("Z")
+    assert cutoffs[0][-4:-1].isdigit()
+
+
+class _RecordingSpotify:
+    """Records album-tracklist fetches and playlist writes."""
+
+    def __init__(self) -> None:
+        self.album_tracks_calls: list[str] = []
+        self.created: list[str] = []
+        self.added: list[tuple[str, list[str]]] = []
+
+    def album_tracks(self, album_id: str, limit: int = 50, offset: int = 0) -> dict:
+        self.album_tracks_calls.append(album_id)
+        return {"items": [{"uri": f"spotify:track:{album_id}-{offset}"}], "next": None}
+
+    def user_playlist_create(self, user_id: str, name: str, public: bool) -> dict:
+        self.created.append(name)
+        return {"id": f"pl-{len(self.created)}"}
+
+    def playlist_add_items(self, playlist_id: str, uris: list[str]) -> dict:
+        self.added.append((playlist_id, list(uris)))
+        return {}
+
+
+def test_create_album_playlists_fetches_each_tracklist_once() -> None:
+    now = datetime.now(UTC)
+    listens = [_listen("A", f"a{i}", (now - timedelta(days=1)).isoformat()) for i in range(3)]
+    windows = [albums.WindowSpec(*window) for window in config.ALBUM_WINDOWS]
+    plans = albums.group_albums_by_window(listens, windows, config.MIN_TRACKS_PER_ALBUM, now=now)
+
+    spotify = _RecordingSpotify()
+    tracks_cache: dict[str, list[str]] = {}
+    main_module._create_album_playlists(spotify, plans, {"A": "album-A"}, tracks_cache, user_id="u")
+
+    # A qualifies for Last 7 / 30 / 90 Days: one fetch serves all windows.
+    assert len([plan for plan in plans if plan.albums]) == 3
+    assert spotify.album_tracks_calls == ["album-A"]
+    assert len(spotify.created) == 3

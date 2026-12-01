@@ -10,7 +10,7 @@ Spotify playlist generator. Python 3.12, `src/` layout, package `app`.
 - Lint: `uv run ruff check src tests`
 - Format: `uv run ruff format src tests` (config: line-length 100, select `E,F,I,UP,B`)
 - Test: `uv run pytest -q`
-- Run: `uv run python -m app <subcommand>` → `auth | import <path> | poll | recent [N] | sync-genres | sync-albums | organize`; flags `--dry-run`, `--top N`.
+- Run: `uv run python -m app <subcommand>` → `auth | import <path> | poll | recent [N] | sync-genres [--tracks {all,listened,popular}] | sync-albums | organize | prune [--yes] | picker [--host H] [--port P]`; flags `--dry-run`, `--top N`.
 
 ## Storage
 

@@ -45,6 +45,17 @@ def parse_iso_timestamp(ts: str) -> datetime | None:
     return dt
 
 
+def format_iso_millis(ts: datetime) -> str:
+    """Format *ts* like stored listen timestamps: ``YYYY-MM-DDTHH:MM:SS.mmmZ``.
+
+    The poll writer stores UTC ISO strings with millisecond precision (imports
+    may omit them); formatting read cutoffs the same way keeps string
+    comparisons in SQL correct.
+    """
+    utc = ts.astimezone(UTC)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
 def added_at_in_window(
     added_at: str | None, *, window_days: int, now: datetime | None = None
 ) -> bool:

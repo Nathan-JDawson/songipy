@@ -1,4 +1,4 @@
-from app.library import resolve_track_to_album_map
+from app.library import _MAX_PAGES, get_album_tracks, iter_saved_tracks, resolve_track_to_album_map
 from app.picker_logic import pick_dominant_album
 
 
@@ -86,6 +86,49 @@ def test_resolve_track_to_album_map_empty_input() -> None:
     spotify = MetadataSpotify()
     assert resolve_track_to_album_map(spotify, []) == {}
     assert spotify.batches == []
+
+
+# --- pagination caps -----------------------------------------------------
+
+
+class _AlwaysNextSavedTracks:
+    """Ignores offset and always advertises a next page."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def current_user_saved_tracks(self, limit: int = 50, offset: int = 0) -> dict:
+        self.calls += 1
+        return {"items": [{"track": {"uri": "spotify:track:x"}}], "next": "next"}
+
+
+class _AlwaysNextAlbumTracks:
+    """Ignores offset and always advertises a next page."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def album_tracks(self, album_id: str, limit: int = 50, offset: int = 0) -> dict:
+        self.calls += 1
+        return {"items": [{"uri": "spotify:track:x"}], "next": "next"}
+
+
+def test_iter_saved_tracks_stops_at_page_cap() -> None:
+    spotify = _AlwaysNextSavedTracks()
+
+    tracks = list(iter_saved_tracks(spotify))
+
+    assert spotify.calls == _MAX_PAGES
+    assert len(tracks) == _MAX_PAGES
+
+
+def test_get_album_tracks_stops_at_page_cap() -> None:
+    spotify = _AlwaysNextAlbumTracks()
+
+    tracks = get_album_tracks(spotify, "album-A")
+
+    assert spotify.calls == _MAX_PAGES
+    assert len(tracks) == _MAX_PAGES
 
 
 # --- pick_dominant_album (shared with sync-albums) -----------------------

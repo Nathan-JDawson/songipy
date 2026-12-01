@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import spotipy
 from fastapi.testclient import TestClient
 
 from app import db as db_module
@@ -250,6 +251,7 @@ def _make_client(
     prefix: str | None = "",
     saved_albums_cache_ttl: float = 120.0,
     album_metadata_cache_ttl: float = 120.0,
+    track_cache_ttl: float = 120.0,
 ) -> TestClient:
     # An explicit `password=""` disables the picker gate for this app instance
     # regardless of the ambient environment, so API tests are hermetic even when
@@ -262,6 +264,7 @@ def _make_client(
         prefix=prefix,
         saved_albums_cache_ttl=saved_albums_cache_ttl,
         album_metadata_cache_ttl=album_metadata_cache_ttl,
+        track_cache_ttl=track_cache_ttl,
     )
     return TestClient(app)
 
@@ -422,6 +425,7 @@ def test_api_albums_picks_dominant_release_over_representative_track() -> None:
     assert rows[0]["album_id"] == "dead-album"
     assert rows[0]["name"] == "Dead Company"
     assert rows[0]["track_count"] == 10
+    assert rows[0]["resolvable"] is True
 
     tracks = client.get("/api/albums/dead-album/tracks").json()["tracks"]
     assert [track["uri"] for track in tracks] == [track["uri"] for track in album_tracks]
@@ -448,6 +452,110 @@ def test_api_albums_unresolvable_entry_keeps_name_key_fallback() -> None:
     assert row["cover_url"] is None
     assert row["track_count"] == 3  # distinct DB tracks in the window
     assert row["source"] == "listened"
+    assert row["resolvable"] is False  # name-key fallback -> unusable as a Spotify id
+
+
+class _FailingAlbumTracksSpotify(FakeSpotify):
+    """A client whose album lookup fails with a Spotify 404."""
+
+    def album_tracks(self, album_id: str, limit: int = 50, offset: int = 0) -> dict:
+        self.calls["album_tracks"].append((album_id, limit, offset))
+        raise spotipy.SpotifyException(404, -1, "album not found")
+
+
+def test_album_tracks_unusable_id_returns_404_not_500() -> None:
+    db = _seed_db(_recent_listens(3))
+    client = _make_client(db, _FailingAlbumTracksSpotify({}, uri_to_album={}))
+
+    resp = client.get("/api/albums/name-key-album/tracks")
+
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "album tracks unavailable"
+
+
+def test_generate_with_only_unresolvable_row_creates_nothing() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = _UnresolvableAlbumSpotify({}, uri_to_album={})
+    client = _make_client(db, spotify)
+
+    rows = client.get("/api/albums?window=7").json()["albums"]
+    assert rows[0]["resolvable"] is False
+
+    resp = client.post("/api/generate", json={"title": "Nope", "album_ids": [rows[0]["album_id"]]})
+
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "no tracks resolved"
+    # No stranded empty playlist: nothing was created or populated.
+    assert spotify.calls["created"] == []
+    assert spotify.calls["added"] == []
+
+
+def test_spotify_client_created_once_across_requests() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:r{i}": "album-A" for i in range(3)},
+    )
+    built: list[FakeSpotify] = []
+
+    def factory() -> FakeSpotify:
+        built.append(spotify)
+        return spotify
+
+    app = picker.create_app(db=db, spotify_factory=factory, password="", prefix="")
+    client = TestClient(app)
+
+    assert client.get("/api/albums?window=7").status_code == 200
+    assert client.get("/api/albums?window=30").status_code == 200
+    assert len(built) == 1
+
+
+def test_api_albums_reads_only_within_max_window(monkeypatch) -> None:
+    now = datetime.now(UTC)
+    listens = [
+        _listen("Ancient", f"spotify:track:old{i}", _iso(now - timedelta(days=100)))
+        for i in range(3)
+    ]
+    listens += [
+        _listen("Borderline", f"spotify:track:edge{i}", _iso(now - timedelta(days=92)))
+        for i in range(3)
+    ]
+    listens += [
+        _listen("Recent", f"spotify:track:new{i}", _iso(now - timedelta(days=1))) for i in range(3)
+    ]
+    db = _seed_db(listens)
+    spotify = FakeSpotify(
+        {},
+        uri_to_album={f"spotify:track:new{i}": "album-new" for i in range(3)},
+    )
+
+    captured: dict[str, str] = {}
+    real_listens_since = db_module.listens_since
+
+    def spy(database, iso_ts):
+        captured["cutoff"] = iso_ts
+        return real_listens_since(database, iso_ts)
+
+    monkeypatch.setattr(picker.db_module, "listens_since", spy)
+
+    def fail_full_scan(database):
+        raise AssertionError("api_albums must not load every listen")
+
+    monkeypatch.setattr(picker.db_module, "all_listens_ordered", fail_full_scan)
+
+    client = _make_client(db, spotify)
+    rows = client.get("/api/albums?window=90").json()["albums"]
+
+    # Only the in-window album survives; older listens were never fetched.
+    assert [row["album_id"] for row in rows] == ["album-new"]
+    assert set(spotify.calls["tracks"][0]) == {f"spotify:track:new{i}" for i in range(3)}
+
+    # The read cutoff is 91 days back, formatted like the stored rows.
+    cutoff = picker_logic.parse_iso_timestamp(captured["cutoff"])
+    assert cutoff is not None
+    assert timedelta(days=91) - timedelta(seconds=5) <= now - cutoff < timedelta(days=92)
+    assert captured["cutoff"].endswith("Z")
+    assert captured["cutoff"][-4:-1].isdigit()  # millisecond precision
 
 
 def test_album_metadata_cache_within_ttl() -> None:
@@ -535,6 +643,69 @@ def test_album_metadata_cache_partial_hit_refetches_only_new_uris() -> None:
     assert len(spotify.calls["tracks"]) == 2
     assert set(spotify.calls["tracks"][0]) == {f"spotify:track:a{i}" for i in range(3)}
     assert set(spotify.calls["tracks"][1]) == {f"spotify:track:b{i}" for i in range(3)}
+
+
+# --- album tracklist cache (preview + generate) --------------------------
+
+
+def test_track_cache_two_expands_fetch_once() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify({"album-A": [_track("spotify:track:x0", 1, 1)]}, uri_to_album={})
+    client = _make_client(db, spotify)
+
+    client.get("/api/albums/album-A/tracks")
+    client.get("/api/albums/album-A/tracks")
+
+    assert len(spotify.calls["album_tracks"]) == 1
+
+
+def test_generate_reuses_previewed_tracklist() -> None:
+    db = _seed_db(_recent_listens(3))
+    tracks = [_track(f"spotify:track:x{i}", 1, i + 1) for i in range(3)]
+    spotify = FakeSpotify({"album-A": tracks}, uri_to_album={})
+    client = _make_client(db, spotify)
+
+    preview = client.get("/api/albums/album-A/tracks")
+    assert preview.status_code == 200
+    resp = client.post("/api/generate", json={"title": "Picks", "album_ids": ["album-A"]})
+
+    assert resp.status_code == 200
+    assert resp.json()["track_count"] == 3
+    assert len(spotify.calls["album_tracks"]) == 1  # Generate reused the preview
+
+
+def test_track_cache_ttl_expiry(monkeypatch) -> None:
+    class Clock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr(picker, "time", clock)
+
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify({"album-A": [_track("spotify:track:x0", 1, 1)]}, uri_to_album={})
+    client = _make_client(db, spotify, track_cache_ttl=10.0)
+
+    client.get("/api/albums/album-A/tracks")
+    client.get("/api/albums/album-A/tracks")  # within TTL -> cached
+    assert len(spotify.calls["album_tracks"]) == 1
+
+    clock.now += 11.0
+    client.get("/api/albums/album-A/tracks")  # expired -> refetch
+    assert len(spotify.calls["album_tracks"]) == 2
+
+
+def test_track_cache_disabled_with_zero_ttl() -> None:
+    db = _seed_db(_recent_listens(3))
+    spotify = FakeSpotify({"album-A": [_track("spotify:track:x0", 1, 1)]}, uri_to_album={})
+    client = _make_client(db, spotify, track_cache_ttl=0)
+
+    client.get("/api/albums/album-A/tracks")
+    client.get("/api/albums/album-A/tracks")
+
+    assert len(spotify.calls["album_tracks"]) == 2
 
 
 def test_api_albums_resolves_union_in_one_batched_call() -> None:
@@ -721,6 +892,7 @@ def test_api_albums_includes_zero_listen_library_album() -> None:
             "last_played_at": None,
             "added_at": added_at,
             "source": "library",
+            "resolvable": True,
         }
     ]
     # Library metadata comes from the saved-album object, not the tracks API.
@@ -1298,3 +1470,21 @@ def test_picker_pages_use_no_root_absolute_same_origin_urls() -> None:
 
     assert 'action="/login"' not in picker.LOGIN_FORM
     assert 'action="/logout"' not in html
+
+
+def test_picker_html_escapes_remote_strings_before_inner_html() -> None:
+    html_path = Path(__file__).resolve().parents[1] / "src" / "app" / "static" / "picker.html"
+    html = html_path.read_text(encoding="utf-8")
+
+    # Values that can carry remote/raw text are escaped at every innerHTML sink.
+    for escaped in (
+        "escapeHtml(detail)",
+        "escapeHtml(data.url)",
+        "escapeHtml(when)",
+        "escapeHtml(title)",
+    ):
+        assert escaped in html, f"unescaped innerHTML interpolation: {escaped}"
+
+    # Unresolvable rows are dimmed and never selectable.
+    assert "album.resolvable === false" in html or "album.resolvable !== false" in html
+    assert "unresolvable" in html

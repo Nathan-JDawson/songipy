@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import sqlite3
 
 import pytest
@@ -189,3 +191,62 @@ def test_sql_errors_are_not_masked_by_reconnect(tmp_path) -> None:
     # connection: the reconnect-and-retry path must not turn it into success.
     with pytest.raises(sqlite3.OperationalError):
         all_listens_ordered(database)
+
+
+# --- Postgres idle-in-transaction ---------------------------------------
+
+
+class _FakeCursor:
+    def __init__(self, rows: list[dict]) -> None:
+        self._rows = rows
+        self.closed = False
+
+    def execute(self, sql: str, params: list) -> None:
+        self.sql = sql
+        self.params = params
+
+    def fetchall(self) -> list[dict]:
+        return self._rows
+
+    def close(self) -> None:
+        self.closed = True
+
+    def __enter__(self) -> _FakeCursor:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+class _FakePostgresConn:
+    """Minimal psycopg-like connection recording transaction control."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.rollbacks = 0
+        self.commits = 0
+        self.closed = False
+
+    def cursor(self) -> _FakeCursor:
+        return _FakeCursor(self.rows)
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_read_query_rolls_back_to_end_postgres_transaction() -> None:
+    database = Database("postgresql://user:pass@localhost/songipy")
+    conn = _FakePostgresConn([{"track_uri": "spotify:track:1"}])
+    database._conn = conn  # bypass the real psycopg driver
+
+    rows = all_listens_ordered(database)
+
+    assert rows == [{"track_uri": "spotify:track:1"}]
+    assert conn.rollbacks == 1
+    assert conn.commits == 0  # reads never commit or hand out a lingering txn
