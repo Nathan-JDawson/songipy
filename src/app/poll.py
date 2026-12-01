@@ -7,6 +7,7 @@ from typing import Any
 
 from app import api
 from app.db import Database, upsert_listens
+from app.timestamps import normalize_played_at
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,7 @@ def item_to_row(item: dict) -> dict[str, Any]:
     track = item["track"]
     context = item.get("context") or {}
     return {
-        "played_at": item["played_at"],
+        "played_at": normalize_played_at(item["played_at"]),
         "track_uri": track["uri"],
         "track_name": track.get("name"),
         "artist_name": ", ".join(artist["name"] for artist in track.get("artists", [])),

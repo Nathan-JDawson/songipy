@@ -80,16 +80,13 @@ def folder_name_for(
     target: PlaylistTarget,
     *,
     root: str = DEFAULT_ROOT,
-    flat: bool = True,
 ) -> str:
     """Return the real Spotify folder name for a playlist target.
 
-    Flat mode (the MVP) uses a single folder named ``"<root> <subfolder>"``
-    (e.g. ``"Songipy Albums"``). Nested folders are not implemented in the MVP,
-    so ``flat=False`` returns the same flat name; ``root`` is stripped and an
-    empty root falls back to just the subfolder name.
+    The MVP uses flat folders, so this is a single name ``"<root> <subfolder>"``
+    (e.g. ``"Songipy Albums"``). ``root`` is stripped and an empty root falls
+    back to just the subfolder name.
     """
-    del flat  # nested folders are not implemented in the MVP
     root = root.strip()
     return f"{root} {target.subfolder}".strip()
 

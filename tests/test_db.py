@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from app.db import (
+    COLUMNS,
     Database,
     all_listens_ordered,
     create_schema,
@@ -250,3 +251,124 @@ def test_read_query_rolls_back_to_end_postgres_transaction() -> None:
     assert rows == [{"track_uri": "spotify:track:1"}]
     assert conn.rollbacks == 1
     assert conn.commits == 0  # reads never commit or hand out a lingering txn
+
+
+# --- Postgres bulk upsert ------------------------------------------------
+
+
+class _BulkCopy:
+    def __init__(self, rows: list[list]) -> None:
+        self._rows = rows
+
+    def __enter__(self) -> _BulkCopy:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+    def write_row(self, row: list) -> None:
+        self._rows.append(row)
+
+
+class _BulkCursor:
+    """Minimal psycopg-like cursor for the staging-table upsert flow."""
+
+    def __init__(self, insert_rowcount: int | None) -> None:
+        self._insert_rowcount = insert_rowcount
+        self.rowcount = 0
+        self.executed: list[str] = []
+        self.copy_sql: str | None = None
+        self.copied: list[list] = []
+
+    def __enter__(self) -> _BulkCursor:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: object = None) -> None:
+        self.executed.append(sql)
+        if sql.startswith("INSERT INTO listens"):
+            self.rowcount = self._insert_rowcount
+
+    def copy(self, sql: str) -> _BulkCopy:
+        self.copy_sql = sql
+        return _BulkCopy(self.copied)
+
+
+class _BulkConn:
+    def __init__(self, insert_rowcount: int | None) -> None:
+        self.cursor_obj = _BulkCursor(insert_rowcount)
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+
+    def cursor(self) -> _BulkCursor:
+        return self.cursor_obj
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_placeholder_matches_backend() -> None:
+    assert Database("postgresql://user:pass@localhost/songipy").placeholder == "%s"
+    assert Database("sqlite:///:memory:").placeholder == "?"
+
+
+def test_backend_detected_from_url_scheme() -> None:
+    for url in ("postgresql://user:pass@host/db", "postgres://user:pass@host/db"):
+        assert Database(url).backend == "postgresql"
+    for url in ("sqlite:///local.db", "sqlite:///:memory:", ":memory:"):
+        assert Database(url).backend == "sqlite"
+
+
+def test_postgres_bulk_upsert_uses_staging_copy_and_rowcount() -> None:
+    database = Database("postgresql://user:pass@localhost/songipy")
+    conn = _BulkConn(insert_rowcount=2)
+    database._conn = conn
+    rows = [
+        _row("2026-09-14T12:00:00.000Z", "spotify:track:1"),
+        _row("2026-09-14T12:01:00.000Z", "spotify:track:2"),
+    ]
+
+    assert upsert_listens(database, rows) == 2
+
+    cursor = conn.cursor_obj
+    assert cursor.executed[0] == (
+        "CREATE TEMP TABLE _staging_listens (LIKE listens) ON COMMIT DROP"
+    )
+    assert cursor.copy_sql == (
+        "COPY _staging_listens "
+        "(played_at, track_uri, track_name, artist_name, album_name, context_uri, "
+        "ms_played, skipped) FROM STDIN"
+    )
+    assert cursor.copied == [[row.get(column) for column in COLUMNS] for row in rows]
+    assert cursor.executed[1].startswith("INSERT INTO listens (played_at, track_uri,")
+    assert "ON CONFLICT (played_at, track_uri) DO NOTHING" in cursor.executed[1]
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
+
+
+def test_postgres_bulk_upsert_null_rowcount_returns_zero() -> None:
+    database = Database("postgresql://user:pass@localhost/songipy")
+    conn = _BulkConn(insert_rowcount=None)
+    database._conn = conn
+
+    inserted = upsert_listens(database, [_row("2026-09-14T12:00:00.000Z", "spotify:track:1")])
+
+    assert inserted == 0
+    assert conn.commits == 1
+
+
+# --- schema consistency --------------------------------------------------
+
+
+def test_columns_match_schema_ddl(db: Database) -> None:
+    info = db.connect().execute("PRAGMA table_info(listens)").fetchall()
+    assert tuple(row["name"] for row in info) == COLUMNS

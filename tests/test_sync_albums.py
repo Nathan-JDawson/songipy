@@ -135,3 +135,58 @@ def test_create_album_playlists_fetches_each_tracklist_once() -> None:
     assert len([plan for plan in plans if plan.albums]) == 3
     assert spotify.album_tracks_calls == ["album-A"]
     assert len(spotify.created) == 3
+
+
+class _ResolveAlbumSpotify:
+    """A fake that maps a single's URI and an album's URIs to releases."""
+
+    def __init__(self) -> None:
+        self.batches: list[list[str]] = []
+
+    def tracks(self, uris: list[str]) -> dict:
+        self.batches.append(list(uris))
+        items = []
+        for uri in uris:
+            if uri == "spotify:track:single0":
+                album_id, total_tracks = "dead-single", 1
+            else:
+                album_id, total_tracks = "dead-album", 10
+            items.append(
+                {
+                    "uri": uri,
+                    "album": {
+                        "id": album_id,
+                        "name": "Dead Company",
+                        "artists": [{"name": "Artist"}],
+                        "images": [],
+                        "total_tracks": total_tracks,
+                    },
+                }
+            )
+        return {"tracks": items}
+
+
+def test_resolve_album_ids_picks_dominant_release() -> None:
+    now = datetime.now(UTC)
+    # A 1-track single was played first; the 10-track album owns most of the
+    # entry's distinct URIs and must win.
+    listens = [
+        _listen("Dead Company", "spotify:track:single0", (now - timedelta(days=2)).isoformat())
+    ]
+    listens += [
+        _listen("Dead Company", f"spotify:track:album{i}", (now - timedelta(days=1)).isoformat())
+        for i in range(10)
+    ]
+    windows = [albums.WindowSpec(*window) for window in config.ALBUM_WINDOWS]
+    plans = albums.group_albums_by_window(listens, windows, config.MIN_TRACKS_PER_ALBUM, now=now)
+
+    spotify = _ResolveAlbumSpotify()
+    resolved = main_module._resolve_album_ids(plans, spotify)
+
+    assert resolved == {"Dead Company": "dead-album"}
+    # Resolution used the grouping's track_uris (no raw-listen rescan needed).
+    assert len(spotify.batches) == 1
+    assert set(spotify.batches[0]) == {
+        "spotify:track:single0",
+        *(f"spotify:track:album{i}" for i in range(10)),
+    }

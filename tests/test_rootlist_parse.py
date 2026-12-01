@@ -93,6 +93,24 @@ def test_parse_rootlist_unmatched_end_group_is_ignored() -> None:
     assert placements == {"spotify:playlist:p1": None}
 
 
+def test_parse_rootlist_unmatched_start_group_keeps_scope_deterministically() -> None:
+    # A start-group with no matching end-group cannot corrupt parsing: the
+    # folder is recorded and every following playlist stays inside it (the
+    # stack is never popped).
+    items = _items(
+        "spotify:playlist:before",
+        "spotify:start-group:aaaabbbbccccdddd:Orphan",
+        "spotify:playlist:inside",
+    )
+    folders, placements = parse_rootlist_items(items)
+
+    assert folders == {("Orphan",): "spotify:start-group:aaaabbbbccccdddd"}
+    assert placements == {
+        "spotify:playlist:before": None,
+        "spotify:playlist:inside": ("Orphan",),
+    }
+
+
 def test_parse_rootlist_empty_name_group_keeps_parent_nesting() -> None:
     items = _items(
         "spotify:start-group:1111222233334444:Parent",

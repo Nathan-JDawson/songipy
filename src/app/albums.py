@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.timestamps import parse_iso_utc
+
 
 @dataclass(frozen=True)
 class WindowSpec:
@@ -20,6 +22,7 @@ class AlbumRef:
     key: str
     name: str
     track_uri: str  # representative (first seen) track URI in window
+    track_uris: frozenset[str]  # distinct track URIs heard in the window
     last_played_at: str  # max played_at in window (ISO string)
 
 
@@ -35,25 +38,6 @@ def album_identity(listen: dict) -> str:
     if album_name:
         return album_name
     return listen.get("track_uri") or ""
-
-
-def _parse_iso(ts: str) -> datetime | None:
-    """Parse an ISO-8601 timestamp, tolerating a trailing ``Z`` UTC marker.
-
-    ``datetime.fromisoformat`` understands ``+00:00`` but not a trailing ``Z``
-    (as written by the poll/import writers), so translate ``Z`` first. Offset-less
-    timestamps are assumed to be UTC. Returns ``None`` when the string cannot be
-    parsed.
-    """
-    if ts.endswith("Z"):
-        ts = f"{ts[:-1]}+00:00"
-    try:
-        dt = datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
 
 
 def group_albums_by_window(
@@ -89,7 +73,7 @@ def group_albums_by_window(
             played_at = listen.get("played_at")
             if not played_at:
                 continue
-            parsed = _parse_iso(played_at)
+            parsed = parse_iso_utc(played_at)
             if parsed is None or not (start_dt <= parsed <= end_dt):
                 continue
             key = album_identity(listen)
@@ -115,6 +99,7 @@ def group_albums_by_window(
                     key=key,
                     name=entry["name"],
                     track_uri=entry["first_track_uri"],
+                    track_uris=frozenset(entry.get("track_uris", set())),
                     last_played_at=entry["last_played_at"],
                 )
             )

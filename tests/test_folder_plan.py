@@ -138,14 +138,6 @@ def test_folder_name_for_flat_genres() -> None:
     assert folder_name_for(target) == "Songipy Genres"
 
 
-def test_folder_name_for_flat_false_returns_flat_name() -> None:
-    # Nested folders are not implemented in the MVP; `flat=False` still returns
-    # the flat name.
-    target = _albums()
-    assert target is not None
-    assert folder_name_for(target, flat=False) == "Songipy Albums"
-
-
 def test_folder_name_for_strips_root_parameter() -> None:
     target = _albums()
     assert target is not None

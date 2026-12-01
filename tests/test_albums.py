@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+from app import albums as albums_module
 from app.albums import WindowSpec, album_identity, group_albums_by_window
 
 NOW = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
@@ -55,7 +56,15 @@ def test_repeated_track_uri_does_not_inflate_distinct_count() -> None:
     assert group_albums_by_window(listens, [LAST_7], 3, now=NOW)[0].albums == []
 
 
-def test_albums_shuffled() -> None:
+def test_albums_shuffled(monkeypatch) -> None:
+    calls: list[list] = []
+
+    def reverse_shuffle(items: list) -> None:
+        calls.append(list(items))
+        items.reverse()
+
+    monkeypatch.setattr(albums_module.random, "shuffle", reverse_shuffle)
+
     listens = [
         _listen("A", "a1", _days_ago(3)),
         _listen("A", "a2", _days_ago(3)),
@@ -67,7 +76,10 @@ def test_albums_shuffled() -> None:
 
     plans = group_albums_by_window(listens, [LAST_7], 3, now=NOW)
 
-    assert {album.key for album in plans[0].albums} == {"A", "B"}
+    # Shuffle is actually invoked and its result is used (grouping order A, B is
+    # reversed here), not merely a set of the right albums.
+    assert len(calls) == 1
+    assert [album.key for album in plans[0].albums] == ["B", "A"]
 
 
 def test_identity_falls_back_to_track_uri() -> None:
@@ -83,6 +95,7 @@ def test_same_album_appears_in_multiple_windows() -> None:
 
     assert [album.key for album in plans[0].albums] == ["A"]
     assert [album.key for album in plans[1].albums] == ["A"]
+    assert plans[0].albums[0].track_uris == frozenset({"t1", "t2", "t3"})
 
 
 def test_window_boundaries_inclusive() -> None:

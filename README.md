@@ -8,7 +8,7 @@ The project uses your **saved library** (for genre playlists), your **listening 
 
 - **Genre playlists** (`sync-genres`) — your saved tracks grouped by their artists' genres, one timestamped playlist per genre (only genres with ≥ 50 songs).
 - **Date-range album playlists** (`sync-albums`) — every album you've recently listened to, grouped into playlists by time window: `Last 7 Days`, `Last 30 Days`, `Days 8-14`, `Last 90 Days`. Albums play back-to-back in a random order (shuffled fresh on every run).
-- **Listening history** — one-time `import` of your Spotify data export, plus a continuous `poll` that records new plays every 15 minutes (local cron on the server).
+- **Listening history** — one-time `import` of a 2023+ Spotify data export, plus a continuous `poll` that records new plays every 15 minutes (local cron on the server).
 - **Real folders** (`organize`) — files all `Songipy/…` playlists into real Spotify folders using the web player's internal API (local-only).
 - **Interactive album picker** (`picker`) — a local web app that lists recently-listened albums and albums you've recently saved to your library; pick whole albums, order or shuffle them, preview tracklists, and generate a fresh Spotify playlist (local-only).
 - **Folder-style naming** — all generated playlists are named `Songipy/Albums/…` and `Songipy/Genres/…` so they group together even before `organize` is run.
@@ -35,11 +35,14 @@ Copy-Item .env.example .env
 # 3. Log in once to mint a refresh token (opens a browser)
 uv run python -m app auth
 
-# 4. Import your Spotify data export (a .zip or extracted folder of Streaming_History_*.json)
+# 4. Import your Spotify data export (2023+ only; a .zip or extracted folder of
+#    Streaming_History_*.json, where rows carry spotify_track_uri)
 uv run python -m app import "path\to\MyData.zip"
 ```
 
 `.env` is gitignored. Never commit it, `.tokens.json`, or the Client ID.
+
+> **Import format**: only Spotify exports from **2023 onward** are supported. Rows must carry `spotify_track_uri`; older exports (`trackName`/`artistName`/`msPlayed`, no URI) have no track identity and are skipped. Import streams one JSON file at a time and upserts in batches, so large exports don't need to fit in memory.
 
 ### Environment variables
 
@@ -68,7 +71,7 @@ uv run python -m app <command> [--dry-run] [--top N]
 | Command | Description |
 |---|---|
 | `auth` | Interactive login; caches the token in `.tokens.json` |
-| `import <path>` | Import a Spotify data export (zip or directory) into the listens DB |
+| `import <path>` | Import a 2023+ Spotify data export (zip or directory; rows need `spotify_track_uri`) into the listens DB |
 | `poll` | Fetch recent plays and store new ones (runs every 15 min via a local cron on the server; GitHub Actions is a manual fallback) |
 | `recent [N]` | Print the last N listens from the DB (default 10) |
 | `sync-genres` | Create per-genre playlists from saved tracks (`--tracks {all,listened,popular}`) |
@@ -215,7 +218,8 @@ src/app/
   __main__.py      # CLI (auth, import, poll, recent, sync-genres, sync-albums, organize, prune, picker)
   auth.py          # PKCE + refresh-token auth
   db.py            # Postgres/SQLite storage layer (listens table)
-  import_history.py# Spotify export parser
+  timestamps.py    # canonical ISO-8601 UTC parse/format helpers
+  import_history.py# streaming Spotify export parser (2023+ exports only)
   poll.py          # recently-played poller
   library.py       # saved tracks / album track pagination
   classify.py      # artist genres -> per-genre track lists

@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.timestamps import format_iso_millis as format_iso_millis
+from app.timestamps import parse_iso_utc
+
 MAX_ALBUMS = 50
 
 
@@ -28,32 +31,12 @@ def album_identity(listen: dict) -> str:
 
 
 def parse_iso_timestamp(ts: str) -> datetime | None:
-    """Parse an ISO-8601 timestamp, tolerating a trailing ``Z`` UTC marker.
+    """Deprecated alias for :func:`app.timestamps.parse_iso_utc`.
 
-    ``datetime.fromisoformat`` understands ``+00:00`` but not a trailing ``Z``
-    (as written by the poll/import writers), so translate ``Z`` first.
-    Offset-less timestamps are assumed to be UTC.
+    Kept as a thin re-export so existing imports keep working; new code should
+    use :mod:`app.timestamps` directly.
     """
-    if ts.endswith("Z"):
-        ts = f"{ts[:-1]}+00:00"
-    try:
-        dt = datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
-
-
-def format_iso_millis(ts: datetime) -> str:
-    """Format *ts* like stored listen timestamps: ``YYYY-MM-DDTHH:MM:SS.mmmZ``.
-
-    The poll writer stores UTC ISO strings with millisecond precision (imports
-    may omit them); formatting read cutoffs the same way keeps string
-    comparisons in SQL correct.
-    """
-    utc = ts.astimezone(UTC)
-    return utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return parse_iso_utc(ts)
 
 
 def added_at_in_window(

@@ -131,6 +131,66 @@ def test_get_album_tracks_stops_at_page_cap() -> None:
     assert len(tracks) == _MAX_PAGES
 
 
+# --- pagination behavior -------------------------------------------------
+
+
+class _SavedTrackPages:
+    def __init__(self, pages: list[dict]) -> None:
+        self._pages = pages
+        self.calls: list[tuple[int, int]] = []
+
+    def current_user_saved_tracks(self, limit: int = 50, offset: int = 0) -> dict:
+        self.calls.append((limit, offset))
+        return self._pages.pop(0)
+
+
+def test_iter_saved_tracks_limit_stops_early() -> None:
+    spotify = _SavedTrackPages(
+        [{"items": [{"track": {"uri": "t1"}}, {"track": {"uri": "t2"}}], "next": "next"}]
+    )
+
+    tracks = list(iter_saved_tracks(spotify, limit=1))
+
+    assert [track["uri"] for track in tracks] == ["t1"]
+    assert spotify.calls == [(50, 0)]  # never asked for page two
+
+
+def test_iter_saved_tracks_skips_null_tracks_and_terminates_on_next_null() -> None:
+    spotify = _SavedTrackPages(
+        [
+            {"items": [{"track": None}, {"track": {"uri": "t1"}}], "next": "next"},
+            {"items": [{"track": {"uri": "t2"}}], "next": None},
+        ]
+    )
+
+    tracks = list(iter_saved_tracks(spotify))
+
+    assert [track["uri"] for track in tracks] == ["t1", "t2"]
+    assert spotify.calls == [(50, 0), (50, 2)]
+
+
+class _AlbumTrackPages:
+    def __init__(self, pages: list[dict]) -> None:
+        self._pages = pages
+        self.calls: list[tuple[int, int]] = []
+
+    def album_tracks(self, album_id: str, limit: int = 50, offset: int = 0) -> dict:
+        self.calls.append((limit, offset))
+        return self._pages.pop(0)
+
+
+def test_get_album_tracks_follows_pages_until_next_null() -> None:
+    spotify = _AlbumTrackPages(
+        [
+            {"items": [{"uri": "u1"}], "next": "next"},
+            {"items": [{"uri": "u2"}, {"uri": "u3"}], "next": None},
+        ]
+    )
+
+    assert get_album_tracks(spotify, "album-A") == ["u1", "u2", "u3"]
+    assert spotify.calls == [(50, 0), (50, 1)]
+
+
 # --- pick_dominant_album (shared with sync-albums) -----------------------
 
 

@@ -8,7 +8,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app import (
     albums,
@@ -17,15 +17,17 @@ from app import (
     classify,
     config,
     folder_plan,
-    folders,
     import_history,
     library,
     picker_logic,
+    timestamps,
 )
 from app import db as db_module
-from app import picker as picker_module
 from app import playlists as playlists_module
 from app import poll as poll_module
+
+if TYPE_CHECKING:
+    from app import folders
 
 logger = logging.getLogger(__name__)
 
@@ -33,11 +35,10 @@ logger = logging.getLogger(__name__)
 def _format_played_at(value: str | None) -> str:
     if not value:
         return "?"
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+    parsed = timestamps.parse_iso_utc(value)
+    if parsed is None:
         return value
-    return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return timestamps.format_iso_millis(parsed)
 
 
 def _get_spotify(scopes: list[str]):
@@ -62,8 +63,7 @@ def _cmd_auth(args: argparse.Namespace) -> int:
 
 
 def _cmd_import(args: argparse.Namespace) -> int:
-    with db_module.Database(config.get_database_url()) as database:
-        db_module.create_schema(database)
+    with _open_db() as database:
         count = import_history.import_export(args.path, database)
     print(f"Imported {count} listens.")
     return 0
@@ -122,9 +122,9 @@ def _create_genre_playlists(
 
 def _cmd_sync_genres(args: argparse.Namespace) -> int:
     spotify = _get_spotify(auth.SCOPES_ALL)
-    tracks = _saved_tracks(spotify, getattr(args, "top", None))
+    tracks = _saved_tracks(spotify, args.top)
     mapping = classify.genre_playlist_map(spotify, tracks)
-    mode = getattr(args, "tracks", config.genre_track_selection())
+    mode = args.tracks
     mapping = _dedupe_genre_mapping(mapping, mode)
     kept = classify.keep_min_genres(mapping, config.MIN_PLAYLIST_TRACKS)
     print(
@@ -134,8 +134,8 @@ def _cmd_sync_genres(args: argparse.Namespace) -> int:
     if not kept:
         print("No genres found for the saved tracks.")
         return 0
-    user_id = api.call_with_retry(spotify.me)["id"] if not getattr(args, "dry_run", False) else None
-    _create_genre_playlists(spotify, kept, dry_run=getattr(args, "dry_run", False), user_id=user_id)
+    user_id = api.call_with_retry(spotify.me)["id"] if not args.dry_run else None
+    _create_genre_playlists(spotify, kept, dry_run=args.dry_run, user_id=user_id)
     return 0
 
 
@@ -151,55 +151,20 @@ def _print_album_plans(plans: list[albums.WindowPlan]) -> None:
         print(f"[dry-run] {name} ({count} album{plural}): {names}")
 
 
-def _resolve_album_ids(
-    plans: list[albums.WindowPlan],
-    spotify: Any,
-    listens: list[dict] | None = None,
-    *,
-    now: datetime | None = None,
-) -> dict[str, str]:
+def _resolve_album_ids(plans: list[albums.WindowPlan], spotify: Any) -> dict[str, str]:
     """Resolve each album key to the Spotify album id that owns most of its plays.
 
     Album entries are grouped by album *name*, so several releases (e.g. a
     single and a full album) can share one key. Resolving the first-seen
     representative track can then pick the wrong, shorter release. Instead,
-    resolve every distinct played URI for the key and keep the release that
-    owns the most of them (ties: more total tracks, then album id).
+    resolve every distinct played URI for the key (collected by the grouping
+    step) and keep the release that owns the most of them (ties: more total
+    tracks, then album id).
     """
     album_uris: dict[str, set[str]] = {}
-    # (keys in this plan, window start, window end) — mirrors the grouping
-    # bounds in ``albums.group_albums_by_window`` (inclusive).
-    plan_bounds: list[tuple[set[str], datetime, datetime]] = []
-    if now is None:
-        now = datetime.now(UTC)
     for plan in plans:
-        keys = {album.key for album in plan.albums}
         for album in plan.albums:
-            uris = album_uris.setdefault(album.key, set())
-            if album.track_uri:
-                uris.add(album.track_uri)
-        plan_bounds.append(
-            (
-                keys,
-                now - timedelta(days=plan.spec.start_days_ago),
-                now - timedelta(days=plan.spec.end_days_ago),
-            )
-        )
-
-    # ``AlbumRef`` exposes only the representative URI; the raw listens carry
-    # every track played for the album inside the window, which is what
-    # dominance needs.
-    for listen in listens or []:
-        key = albums.album_identity(listen)
-        uris = album_uris.get(key)
-        track_uri = listen.get("track_uri")
-        if uris is None or not track_uri:
-            continue
-        played_at = picker_logic.parse_iso_timestamp(listen.get("played_at") or "")
-        if played_at is None:
-            continue
-        if any(key in keys and start <= played_at <= end for keys, start, end in plan_bounds):
-            uris.add(track_uri)
+            album_uris.setdefault(album.key, set()).update(album.track_uris)
 
     all_uris = sorted({uri for uris in album_uris.values() for uri in uris})
     track_to_album = library.resolve_track_to_album_map(spotify, all_uris)
@@ -257,7 +222,7 @@ def _cmd_sync_albums(args: argparse.Namespace) -> int:
     # listens can never contribute to any window.
     now = datetime.now(UTC)
     max_window_days = max(start_days_ago for start_days_ago, _, _ in config.ALBUM_WINDOWS)
-    cutoff = picker_logic.format_iso_millis(now - timedelta(days=max_window_days + 1))
+    cutoff = timestamps.format_iso_millis(now - timedelta(days=max_window_days + 1))
     listens = db_module.listens_since(database, cutoff)
     windows = [albums.WindowSpec(*window) for window in config.ALBUM_WINDOWS]
     plans = albums.group_albums_by_window(listens, windows, config.MIN_TRACKS_PER_ALBUM, now=now)
@@ -266,16 +231,16 @@ def _cmd_sync_albums(args: argparse.Namespace) -> int:
         print("No albums found in any window.")
         return 0
 
-    if getattr(args, "top", None) is not None:
+    if args.top is not None:
         plans = [replace(plan, albums=plan.albums[: max(0, args.top)]) for plan in plans]
 
-    if getattr(args, "dry_run", False):
+    if args.dry_run:
         _print_album_plans(plans)
         return 0
 
     spotify = _get_spotify(auth.SCOPES_ALL)
     user_id = api.call_with_retry(spotify.me)["id"]
-    album_id_cache = _resolve_album_ids(plans, spotify, listens, now=now)
+    album_id_cache = _resolve_album_ids(plans, spotify)
     tracks_cache: dict[str, list[str]] = {}
     _create_album_playlists(spotify, plans, album_id_cache, tracks_cache, user_id=user_id)
     return 0
@@ -291,6 +256,11 @@ def _iter_user_playlists(spotify):
         page = api.call_with_retry(spotify.next, page)
 
 
+def _root_prefix() -> str:
+    """Return the ``<PLAYLIST_ROOT>/`` name prefix, or ``""`` when disabled."""
+    return f"{config.PLAYLIST_ROOT}/" if config.PLAYLIST_ROOT else ""
+
+
 def _cmd_prune(args: argparse.Namespace) -> int:
     """Delete all Songipy-prefixed playlists owned by the current user.
 
@@ -300,7 +270,7 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     spotify = _get_spotify(auth.SCOPES_ALL)
     user_id = api.call_with_retry(spotify.me)["id"]
 
-    prefix = f"{config.PLAYLIST_ROOT}/" if config.PLAYLIST_ROOT else ""
+    prefix = _root_prefix()
     subfolder_prefixes = [f"{sub}/" for sub in config.folder_subfolders()]
 
     targets: list[dict] = []
@@ -314,13 +284,13 @@ def _cmd_prune(args: argparse.Namespace) -> int:
         elif any(name.startswith(sub) for sub in subfolder_prefixes):
             targets.append(playlist)
 
-    if getattr(args, "dry_run", False):
+    if args.dry_run:
         print(f"[dry-run] would delete {len(targets)} playlist(s)")
         for playlist in targets:
             print(f"  {playlist.get('name')}")
         return 0
 
-    if not getattr(args, "yes", False):
+    if not args.yes:
         print(
             "Refusing to delete playlists without confirmation: deletion is "
             "permanent. Re-run with --yes to confirm.",
@@ -343,13 +313,20 @@ def _default_chrome_profile_dir() -> str:
 def _collect_playlist_targets(
     spotify: Any,
 ) -> tuple[list[folder_plan.PlaylistTarget], dict[str, str], list[str]]:
-    """Return (targets, uri_by_name, unrecognized) for the user's Songipy playlists."""
-    prefix = f"{config.PLAYLIST_ROOT}/" if config.PLAYLIST_ROOT else ""
+    """Return (targets, uri_by_name, unrecognized) for the user's Songipy playlists.
+
+    Only playlists owned by the current user are considered (following someone
+    else's Songipy-named playlist must never be moved).
+    """
+    prefix = _root_prefix()
+    user_id = api.call_with_retry(spotify.me)["id"]
     targets: list[folder_plan.PlaylistTarget] = []
     uri_by_name: dict[str, str] = {}
     unrecognized: list[str] = []
     for playlist in _iter_user_playlists(spotify):
         name = playlist.get("name") or ""
+        if (playlist.get("owner") or {}).get("id") != user_id:
+            continue
         if prefix and not name.startswith(prefix):
             continue
         target = folder_plan.parse_playlist_name(
@@ -464,6 +441,8 @@ def _cmd_picker(args: argparse.Namespace) -> int:
 
     import uvicorn
 
+    from app import picker as picker_module
+
     host = args.host
     port = args.port
     app = picker_module.create_app()
@@ -487,11 +466,13 @@ def _cmd_organize(args: argparse.Namespace) -> int:
     player's internal rootlist API; ``--dry-run`` lists the same plan without a
     folder browser (it still authenticates via the Web API to list playlists).
     """
+    from app import folders
+
     settings = config.get_settings()
     spotify = _get_spotify(auth.SCOPES_ALL)
     targets, uri_by_name, unrecognized = _collect_playlist_targets(spotify)
 
-    if getattr(args, "dry_run", False):
+    if args.dry_run:
         # NOTE: dry-run does not launch the folder browser, so it cannot see
         # existing folders/placements.  The plan assumes a clean slate.
         plan = folder_plan.decide_actions(
@@ -535,13 +516,12 @@ def _add_shared_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=argparse.SUPPRESS,
         help="compute and print playlists without writing to Spotify",
     )
     parser.add_argument(
         "--top",
         type=int,
-        default=argparse.SUPPRESS,
+        default=None,
         help="limit saved tracks (sync-genres) or albums per window (sync-albums)",
     )
 
@@ -604,7 +584,6 @@ def build_parser() -> argparse.ArgumentParser:
     prune_parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=argparse.SUPPRESS,
         help="list the playlists that would be deleted without deleting anything",
     )
     prune_parser.add_argument(
@@ -621,7 +600,6 @@ def build_parser() -> argparse.ArgumentParser:
     organize_parser.add_argument(
         "--dry-run",
         action="store_true",
-        default=argparse.SUPPRESS,
         help="list the plan without launching a folder browser "
         "(playlists are still read via the Web API)",
     )
@@ -635,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not getattr(args, "command", None):
+    if args.command is None:
         parser.print_help()
         return 0
 

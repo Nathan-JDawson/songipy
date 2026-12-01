@@ -100,3 +100,70 @@ def test_genre_max_tracks_per_album_clamps_to_one(monkeypatch) -> None:
     assert config.genre_max_tracks_per_album() == 1
     monkeypatch.setenv("GENRE_MAX_TRACKS_PER_ALBUM", "-3")
     assert config.genre_max_tracks_per_album() == 1
+
+
+# --- Settings / DATABASE_URL ---------------------------------------------
+
+
+def test_get_settings_maps_env_to_fields(monkeypatch) -> None:
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client-id")
+    monkeypatch.setenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:9999/callback")
+    monkeypatch.setenv("SPOTIFY_REFRESH_TOKEN", "refresh-token")
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///local.db")
+    monkeypatch.setenv("SPOTIFY_TOKEN_CACHE", "/tmp/token.json")
+    monkeypatch.setenv("SPOTIFY_CHROME_PROFILE", "/tmp/profile")
+    monkeypatch.setenv("SPOTIFY_CHROME_CHANNEL", "msedge")
+    monkeypatch.setenv("SPOTIFY_USERNAME", "account")
+    monkeypatch.setenv("FOLDER_SYNC_HEADLESS", "yes")
+    monkeypatch.setenv("PICKER_PASSWORD", "secret")
+    monkeypatch.setenv("PICKER_URL_PREFIX", "/apps/picker")
+
+    assert config.get_settings() == config.Settings(
+        spotify_client_id="client-id",
+        spotify_redirect_uri="http://127.0.0.1:9999/callback",
+        spotify_refresh_token="refresh-token",
+        database_url="sqlite:///local.db",
+        token_cache_path="/tmp/token.json",
+        spotify_chrome_profile="/tmp/profile",
+        spotify_chrome_channel="msedge",
+        spotify_username="account",
+        folder_sync_headless=True,
+        picker_password="secret",
+        picker_url_prefix="/apps/picker",
+    )
+
+
+def test_get_settings_empty_optional_values_become_none(monkeypatch) -> None:
+    monkeypatch.setenv("SPOTIFY_CHROME_CHANNEL", "")
+    monkeypatch.setenv("SPOTIFY_USERNAME", "")
+    monkeypatch.setenv("PICKER_PASSWORD", "")
+    monkeypatch.setenv("FOLDER_SYNC_HEADLESS", "0")
+
+    settings = config.get_settings()
+
+    assert settings.spotify_chrome_channel is None
+    assert settings.spotify_username is None
+    assert settings.picker_password is None
+    assert settings.folder_sync_headless is False
+
+
+def test_get_settings_defaults(monkeypatch) -> None:
+    monkeypatch.delenv("SPOTIFY_REDIRECT_URI", raising=False)
+    monkeypatch.delenv("PICKER_URL_PREFIX", raising=False)
+
+    settings = config.get_settings()
+
+    assert settings.spotify_redirect_uri == config.DEFAULT_REDIRECT_URI
+    assert settings.picker_url_prefix == "/picker"
+
+
+def test_get_database_url_returns_env_value(monkeypatch) -> None:
+    for url in ("postgresql://user:pass@host/db", "sqlite:///local.db", ":memory:"):
+        monkeypatch.setenv("DATABASE_URL", url)
+        assert config.get_database_url() == url
+
+
+def test_get_database_url_missing_raises(monkeypatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="DATABASE_URL is not set"):
+        config.get_database_url()

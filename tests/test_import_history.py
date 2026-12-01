@@ -1,10 +1,12 @@
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from app.db import Database, create_schema
-from app.import_history import import_export, parse_export
+from app.db import Database, all_listens_ordered, create_schema, upsert_listens
+from app.import_history import import_export, iter_export_rows, parse_export
+from app.poll import item_to_row
 
 
 def _write(directory: Path, name: str, entries: list[dict]) -> None:
@@ -45,7 +47,9 @@ def test_parses_current_format(tmp_path: Path) -> None:
     ]
 
 
-def test_parses_legacy_format(tmp_path: Path) -> None:
+def test_legacy_rows_without_track_uri_are_skipped(tmp_path: Path) -> None:
+    # Only 2023+ exports (with spotify_track_uri) are supported; the old format
+    # has no usable identity and is silently skipped.
     _write(
         tmp_path,
         "StreamingHistory_music_0.json",
@@ -60,19 +64,78 @@ def test_parses_legacy_format(tmp_path: Path) -> None:
         ],
     )
 
-    rows = parse_export(tmp_path)
-
-    assert len(rows) == 1
-    assert rows[0]["track_name"] == "Old Song"
-    assert rows[0]["artist_name"] == "Old Artist"
-    assert rows[0]["album_name"] == "Old Album"
-    assert rows[0]["track_uri"] is None
-    assert rows[0]["context_uri"] is None
+    assert parse_export(tmp_path) == []
+    assert list(iter_export_rows(tmp_path)) == []
 
     database = Database("sqlite:///:memory:")
     create_schema(database)
 
     assert import_export(tmp_path, database) == 0
+
+
+def test_import_export_reads_zip_in_batches(tmp_path: Path) -> None:
+    entries = [
+        {
+            "ts": f"2026-09-14T12:0{i}:00Z",
+            "ms_played": 60000,
+            "spotify_track_uri": f"spotify:track:{i}",
+            "master_metadata_track_name": f"Song {i}",
+            "master_metadata_album_artist_name": "Artist",
+            "master_metadata_album_album_name": "Album",
+        }
+        for i in range(3)
+    ]
+    archive_path = tmp_path / "export.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(
+            "Spotify Extended Streaming History/Streaming_History_Audio_2026.json",
+            json.dumps(entries),
+        )
+
+    database = Database("sqlite:///:memory:")
+    create_schema(database)
+
+    assert import_export(archive_path, database, batch_size=2) == 3
+    rows = all_listens_ordered(database)
+    assert [row["track_uri"] for row in rows] == [f"spotify:track:{i}" for i in range(3)]
+    # Timestamps from the export are normalized to the canonical format.
+    assert rows[0]["played_at"] == "2026-09-14T12:00:00.000Z"
+
+
+def test_poll_and_import_dedupe_on_canonical_played_at(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "Streaming_History_Audio_2026.json",
+        [
+            {
+                "ts": "2026-09-14T12:30:45+00:00",
+                "ms_played": 60000,
+                "spotify_track_uri": "spotify:track:1",
+                "master_metadata_track_name": "Song",
+                "master_metadata_album_artist_name": "Artist",
+                "master_metadata_album_album_name": "Album",
+            }
+        ],
+    )
+    database = Database("sqlite:///:memory:")
+    create_schema(database)
+
+    assert import_export(tmp_path, database) == 1
+
+    item = {
+        "played_at": "2026-09-14T12:30:45Z",
+        "track": {
+            "uri": "spotify:track:1",
+            "name": "Song",
+            "artists": [{"name": "Artist"}],
+            "album": {"name": "Album"},
+        },
+    }
+    # The poll producer renders the same instant identically, so the
+    # (played_at, track_uri) key dedupes instead of inserting a second row.
+    assert item_to_row(item)["played_at"] == "2026-09-14T12:30:45.000Z"
+    assert upsert_listens(database, [item_to_row(item)]) == 0
+    assert len(all_listens_ordered(database)) == 1
 
 
 def test_filters_short_and_skipped_plays(tmp_path: Path) -> None:
