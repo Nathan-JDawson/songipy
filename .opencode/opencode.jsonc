@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Only omos agents (plus this project's omos custom agents) may run here.
+  // Hidden maintenance agents (compaction/title/summary) are not selectable and
+  // are intentionally left enabled.
+  "agents": {
+    "build": { "disabled": true },
+    "plan": { "disabled": true },
+    "general": { "disabled": true },
+    "explore": { "disabled": true }
+  }
+}
