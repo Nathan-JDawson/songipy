@@ -41,7 +41,7 @@ Spotify playlist generator. Python 3.12, `src/` layout, package `app`.
 
 ## Subagents (opencode)
 
-- `project-planner` (planning, read-only), `build-worker` (implementation), `code-reviewer` (lint/test/review). Defined as **omos custom agents** in `.opencode/oh-my-opencode-slim.jsonc` (which also pins the project's omos preset); prompts live in `.opencode/oh-my-opencode-slim/<agent>.md`.
-- `build-worker`/`code-reviewer` inherit the preset's orchestrator model; `project-planner` pins the preset's oracle-tier model. Agent config/prompt edits need an OpenCode host reload to take effect.
+- `project-planner` (planning, read-only), `build-worker` (implementation), `code-reviewer` (lint/test/review). Defined **globally** as omos custom agents in `~/.config/opencode/oh-my-opencode-slim.json`; prompts live in `~/.config/opencode/oh-my-opencode-slim/<agent>.md`. This project only pins the omos preset (`opencode-go-best-price`) in `.opencode/oh-my-opencode-slim.jsonc`.
+- `build-worker`/`code-reviewer` inherit the preset's orchestrator model; `project-planner` pins the preset's oracle-tier model. OpenCode's built-in agents are disabled globally, so only omos agents run. Agent config/prompt edits need an OpenCode host reload to take effect.
 - Workflow rule: route planning → `project-planner`, implementation/edits → `build-worker`, review + test/lint verification → `code-reviewer`. The primary agent does not write project code directly.
 - **README rule**: update `README.md` in the same commit as any change to commands, env vars, behavior, or setup steps — the README must stay current.
